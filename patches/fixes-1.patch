@@ -1,0 +1,696 @@
+diff --git a/Dockerfile b/Dockerfile
+index b01bbde..55b914b 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -9,0 +10 @@ ENV DEBIAN_FRONTEND=noninteractive \
++    BLENDER_USER_EXTENSIONS=/opt/blender-extensions \
+diff --git a/README.md b/README.md
+index d283b4b..18c8904 100644
+--- a/README.md
++++ b/README.md
+@@ -48,0 +49,6 @@ pinned: false
++
++## Small hosts (Render free, 512 MB)
++
++- The server detects its RAM limit and switches to **low-memory mode**: OIDN denoising off (it needs 0.5-1 GB), one render thread, long side capped at 1024 px. Blender also runs under a kernel memory cap, so a heavy render returns `err: oom` instead of crashing the server. Check `/health` for `mem_limit_mb` and `lowmem`.
++- Only one Blender process runs at a time; slow `look` ops move to jobs automatically.
++- `render(remote=true)` uses GitHub Actions for heavy renders; setup is in `guides/troubleshooting.md`.
+diff --git a/blender/render_ops.py b/blender/render_ops.py
+index 356b20b..15081f9 100644
+--- a/blender/render_ops.py
++++ b/blender/render_ops.py
+@@ -101,0 +102,5 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
++    low = bool(req.get("lowmem"))
++    max_side = int(req.get("max_side") or 0)
++    if low and max_side and max(w, h) > max_side:
++        k = max_side / float(max(w, h))
++        w, h = max(2, int(w * k) // 2 * 2), max(2, int(h * k) // 2 * 2)
+@@ -111 +116 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+-    sc.render.threads = 2
++    sc.render.threads = 1 if low else 2
+@@ -113 +118 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+-    sc.cycles.use_denoising = True
++    sc.cycles.use_denoising = not low
+@@ -225,0 +231 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
++        **({"lowmem": "capped res, denoise off (small host)"} if low else {}),
+diff --git a/blender/runner.py b/blender/runner.py
+index 14e2b70..24c0f79 100644
+--- a/blender/runner.py
++++ b/blender/runner.py
+@@ -7,0 +8 @@ import random
++import re
+@@ -39,0 +41,22 @@ def configure_cycles_cpu(samples: int = 16) -> None:
++def apply_runtime_profile(req: dict[str, Any]) -> None:
++    """Low-memory profile: OIDN denoising is the big RAM spike (about 0.5-1 GB), so skip it on small hosts."""
++    if not req.get("lowmem"):
++        return
++    sc = bpy.context.scene
++    if sc.render.engine == "CYCLES":
++        sc.cycles.use_denoising = False
++        sc.cycles.use_auto_tile = True
++        sc.cycles.tile_size = 128
++    sc.render.threads_mode = "FIXED"
++    sc.render.threads = 1
++    sc.render.use_persistent_data = False
++
++
++def prune_stale_blends(blends_dir: Path, stem: str, keep_hash: str) -> None:
++    """Each scene edit changes the hash; drop older cached .blend/manifest files for the same scene."""
++    rx = re.compile(rf"{re.escape(stem)}_[0-9a-f]{{16}}\.(blend|blend1|manifest\.json)")
++    for old in blends_dir.iterdir():
++        if rx.fullmatch(old.name) and keep_hash not in old.name:
++            old.unlink(missing_ok=True)
++
++
+@@ -91,0 +115 @@ def build_or_load_scene(req: dict[str, Any]) -> dict[str, Any]:
++    prune_stale_blends(blends_dir, scene_path.stem, h)
+@@ -103,0 +128 @@ def main() -> None:
++        apply_runtime_profile(req)
+diff --git a/guides/troubleshooting.md b/guides/troubleshooting.md
+index 9466af2..2a1b423 100644
+--- a/guides/troubleshooting.md
++++ b/guides/troubleshooting.md
+@@ -4 +4,4 @@
+-- **`io_scene_vrm unavailable`:** VRM add-on zip did not match Blender 4.5 LTS or failed download during Docker build. Check Dockerfile VRM install step and rebuild Space.
++- **VRM add-on unavailable:** Blender 4.2+ ships it only on extensions.blender.org (the GitHub tags are notice-only stubs). `scripts/install_system.sh` installs it from there at build time; the build log prints `VRM_OK <module>` or `VRM_NOT_ENABLED`. Rebuild after fixing network access.
++- **`err: oom`:** Blender hit the memory cap (small hosts such as Render free, 512 MB). Low-memory mode is automatic: denoise off, single thread, long side capped at 1024 px (`LOWMEM`, `LOWMEM_MAX_SIDE`, `MEM_LIMIT_MB`, `BLENDER_MEM_CAP_MB` override it; `/health` shows `mem_limit_mb` and `lowmem`). For bigger or denoised renders use `render(remote=true)`.
++- **`render(remote=true)`:** renders on GitHub Actions (7 GB RAM). One-time setup: copy `ops/render.yml` from the server repo to `.github/workflows/render.yml` in the workspace repo. The server pushes a `render/<id>` branch with the working tree; the workflow commits `plates/` back; results land in `plates/` like a local render. Takes about 3-6 minutes, mostly installing Blender.
++- **`state: lost` on a job:** the host restarted (free-tier disks are wiped) and job records do not survive. Re-run the job.
+@@ -7 +10 @@
+-- **Slow `render` or `timeout`:** Free HF Spaces has 2 vCPUs. Use `samples=16–24` for tests and `samples=48–64` at `plate_mobile` (`1280x720`) for finals; `render` always runs async—check progress with `job(op="status", job_id=...)`.
++- **Slow `render` or `timeout`:** Small hosts have 0.1-2 vCPUs. Heavy `look` ops run as jobs after 25 s (poll `job(op="result")`, then `look(op="view")` on the returned path). Use `samples=16–24` for tests and `samples=48–64` at `plate_mobile` (`1280x720`) for finals; `render` always runs async—check progress with `job(op="status", job_id=...)`.
+diff --git a/kit/anim_vrm.py b/kit/anim_vrm.py
+index 90c168b..753168d 100644
+--- a/kit/anim_vrm.py
++++ b/kit/anim_vrm.py
+@@ -47,2 +47,4 @@ def ensure_vrm_addon() -> bool:
+-    mod = addon_utils.enable("io_scene_vrm", default_set=False, persistent=False)
+-    return mod is not None
++    for name in ("bl_ext.blender_org.vrm", "bl_ext.user_default.vrm", "io_scene_vrm"):  # 4.2+ extension name first, legacy second
++        if addon_utils.enable(name, default_set=False, persistent=False) is not None:
++            return True
++    return False
+diff --git a/kit/core.py b/kit/core.py
+index e5c329d..0b783f7 100644
+--- a/kit/core.py
++++ b/kit/core.py
+@@ -153 +153,4 @@ class StudioKit:
+-            cobj.parent = self._resolve_obj(parent_name)
++            pobj = self._resolve_obj(parent_name)
++            cobj.parent = pobj
++            # keep world position: without this the child shifts by the parent's own offset
++            cobj.matrix_parent_inverse = pobj.matrix_world.inverted()
+diff --git a/ops/render.yml b/ops/render.yml
+new file mode 100644
+index 0000000..81f10e2
+--- /dev/null
++++ b/ops/render.yml
+@@ -0,0 +1,51 @@
++# Copy this file to .github/workflows/render.yml in the PRIVATE WORKSPACE repo (not the server repo).
++# The server pushes a render/<id> branch; this workflow renders it with Blender and commits the result back.
++name: Remote render
++
++on:
++  push:
++    branches: ["render/**"]
++
++permissions:
++  contents: write
++
++jobs:
++  render:
++    runs-on: ubuntu-latest
++    timeout-minutes: 25
++    steps:
++      - name: Check out workspace
++        uses: actions/checkout@v4
++
++      - name: Check out studio server code
++        uses: actions/checkout@v4
++        with:
++          repository: ${{ github.repository_owner }}/perigee-studio-mcp
++          path: studio-server
++
++      - uses: actions/setup-python@v5
++        with:
++          python-version: "3.11"
++
++      - name: Install Blender (bpy) and helpers
++        run: |
++          sudo apt-get update -qq
++          sudo apt-get install -y -qq ffmpeg libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 libice6 libgomp1
++          python -m pip install --quiet bpy==4.5.0 pillow
++
++      - name: Render
++        run: python studio-server/scripts/remote_render.py
++
++      - name: Commit results back to the render branch
++        if: always()
++        env:
++          BR: ${{ github.ref_name }}
++        run: |
++          mkdir -p .studio
++          [ -f .studio/remote_result.json ] || echo '{"ok":false,"err":"workflow_failed","msg":"render step crashed; see the Actions log"}' > .studio/remote_result.json
++          git config user.name "studio-render"
++          git config user.email "studio-render@users.noreply.github.com"
++          git add -f .studio/remote_result.json
++          if [ -d plates ]; then git add -f plates; fi
++          git commit -m "remote render result"
++          git push origin "HEAD:refs/heads/$BR"
+diff --git a/scripts/install_system.sh b/scripts/install_system.sh
+index 23a12f0..1109c11 100644
+--- a/scripts/install_system.sh
++++ b/scripts/install_system.sh
+@@ -47 +47,3 @@ rm -f /tmp/blender.tar.xz /tmp/blender.sha256
+-# VRM Add-on for Blender (fail-soft)
++# VRM Add-on (fail-soft). Blender 4.2+ ships it ONLY on extensions.blender.org; the GitHub tags are notice-only stubs.
++export BLENDER_USER_EXTENSIONS="/opt/blender-extensions"
++mkdir -p "${BLENDER_USER_EXTENSIONS}"
+@@ -49,5 +51,23 @@ rm -f /tmp/blender.tar.xz /tmp/blender.sha256
+-  curl -fsSL "https://github.com/saturday06/VRM-Addon-for-Blender/archive/refs/tags/${VRM_ADDON_VER}.tar.gz" -o /tmp/vrm.tar.gz
+-  mkdir -p /tmp/vrm_src
+-  tar -xzf /tmp/vrm.tar.gz -C /tmp/vrm_src --strip-components=1
+-  cp -r /tmp/vrm_src/src/io_scene_vrm "/opt/blender/${BLENDER_MAJOR}/scripts/addons_core/io_scene_vrm"
+-  rm -rf /tmp/vrm.tar.gz /tmp/vrm_src
++  curl -fsSL "https://extensions.blender.org/api/v1/extensions/?blender_version=${BLENDER_VER}" -o /tmp/ext_index.json
++  VRM_URL="$(python3 -c "
++import json
++d = json.load(open('/tmp/ext_index.json'))
++print(next((e['archive_url'] for e in d.get('data', []) if e.get('id') == 'vrm'), ''))
++")"
++  [ -n "${VRM_URL}" ]
++  curl -fsSL "${VRM_URL}" -o /tmp/vrm_ext.zip
++  for repo in blender_org user_default; do
++    mkdir -p "${BLENDER_USER_EXTENSIONS}/${repo}/vrm"
++    unzip -q -o /tmp/vrm_ext.zip -d "${BLENDER_USER_EXTENSIONS}/${repo}/vrm"
++  done
++  chmod -R a+rwX "${BLENDER_USER_EXTENSIONS}"
++  rm -f /tmp/ext_index.json /tmp/vrm_ext.zip
++  # build-time check: log which module name actually enables
++  "/opt/blender/blender" -b --factory-startup --python-expr "
++import addon_utils
++for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):
++    if addon_utils.enable(n, default_set=False, persistent=False):
++        print('VRM_OK', n); break
++else:
++    print('VRM_NOT_ENABLED')
++" 2>&1 | grep -E "VRM_OK|VRM_NOT_ENABLED" || true
+diff --git a/scripts/remote_render.py b/scripts/remote_render.py
+new file mode 100644
+index 0000000..80782d9
+--- /dev/null
++++ b/scripts/remote_render.py
+@@ -0,0 +1,43 @@
++"""Runs inside the GitHub Actions render workflow: same Blender code path as the server, via the bpy module."""
++from __future__ import annotations
++
++import json
++import runpy
++import shutil
++import sys
++import traceback
++from pathlib import Path
++
++ws = Path.cwd()
++srv = Path(__file__).resolve().parent.parent
++req_path = ws / ".studio" / "render_request.json"
++out_path = ws / ".studio" / "remote_result.json"
++cache = ws / ".cache"
++res_path = cache / "remote_res.json"
++
++try:
++    req = json.loads(req_path.read_text(encoding="utf-8"))
++    cache.mkdir(parents=True, exist_ok=True)
++    budgets = ws / "budgets.json"
++    req.update({
++        "workspace": str(ws),
++        "cache_dir": str(cache),
++        "result_path": str(res_path),
++        "ffmpeg": shutil.which("ffmpeg") or "ffmpeg",
++        "lowmem": False,
++        "budgets": json.loads(budgets.read_text(encoding="utf-8")) if budgets.exists() else {},
++    })
++    run_req = cache / "remote_req.json"
++    run_req.write_text(json.dumps(req), encoding="utf-8")
++    sys.path.insert(0, str(srv / "blender"))
++    sys.argv = ["runner.py", "--", str(run_req)]
++    runpy.run_path(str(srv / "blender" / "runner.py"), run_name="__main__")
++    out = json.loads(res_path.read_text(encoding="utf-8")) if res_path.exists() else {"ok": False, "err": "no_result"}
++except SystemExit as exc:
++    out = {"ok": False, "err": "exit", "msg": f"runner exited with {exc.code}"}
++except Exception:
++    out = {"ok": False, "err": "remote_error", "msg": traceback.format_exc()[-400:]}
++
++out_path.parent.mkdir(parents=True, exist_ok=True)
++out_path.write_text(json.dumps(out), encoding="utf-8")
++print(json.dumps(out)[:500])
+diff --git a/seed/budgets.json b/seed/budgets.json
+index 2d81174..96a242d 100644
+--- a/seed/budgets.json
++++ b/seed/budgets.json
+@@ -6 +6 @@
+-    "prop": {"max_tris": 4000, "max_draws": 2, "max_tex_px": 1024},
++    "prop": {"max_tris": 4000, "max_draws": 3, "max_tex_px": 1024},
+diff --git a/server/app.py b/server/app.py
+index 105fd05..052c0fb 100644
+--- a/server/app.py
++++ b/server/app.py
+@@ -141 +141 @@ async def look(
+-@mcp.tool(description="Async Cycles CPU render for final 2D plates, passes, or animated clips and sprite sheets.")
++@mcp.tool(description="Async Cycles CPU render for final 2D plates, passes, or animated clips and sprite sheets. remote=true renders on GitHub Actions (more RAM) when the host is too small.")
+@@ -145 +145 @@ async def render(
+-    fps: int = 12, package: str = "atlas", transparent: bool = False,
++    fps: int = 12, package: str = "atlas", transparent: bool = False, remote: bool = False,
+@@ -149 +149,2 @@ async def render(
+-        passes=passes, clip=clip, frame_range=frame_range, every=every, fps=fps, package=package, transparent=transparent,
++        passes=passes, clip=clip, frame_range=frame_range, every=every, fps=fps, package=package,
++        transparent=transparent, remote=remote,
+diff --git a/server/config.py b/server/config.py
+index e5a6125..c8e5293 100644
+--- a/server/config.py
++++ b/server/config.py
+@@ -41 +41,46 @@ TOKTX_BIN = os.environ.get("TOKTX_BIN", shutil.which("toktx") or "toktx")
+-MAX_CACHE_BYTES = int(os.environ.get("MAX_CACHE_MB", "2048")) * 1024 * 1024
++def _detect_mem_limit_mb() -> int | None:
++    """Container RAM limit in MB: MEM_LIMIT_MB override, cgroup v2/v1, or Render's 512 MB free tier."""
++    env = os.environ.get("MEM_LIMIT_MB", "").strip()
++    if env.isdigit():
++        return int(env)
++    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
++        try:
++            raw = Path(p).read_text(encoding="utf-8").strip()
++        except OSError:
++            continue
++        if raw.isdigit():
++            mb = int(raw) // (1024 * 1024)
++            if 64 <= mb < 262144:
++                return mb
++    if os.environ.get("RENDER", "").strip().lower() == "true":
++        return 512
++    return None
++
++
++MEM_LIMIT_MB = _detect_mem_limit_mb()
++_LOW_ENV = os.environ.get("LOWMEM", "").strip().lower()
++LOWMEM = _LOW_ENV in ("1", "true", "yes") or (_LOW_ENV == "" and MEM_LIMIT_MB is not None and MEM_LIMIT_MB < 1800)
++LOWMEM_MAX_SIDE = int(os.environ.get("LOWMEM_MAX_SIDE", "1024"))
++
++
++def self_rss_mb() -> int:
++    try:
++        for ln in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
++            if ln.startswith("VmRSS:"):
++                return int(ln.split()[1]) // 1024
++    except Exception:
++        pass
++    return 120
++
++
++def blender_data_cap_mb() -> int | None:
++    """Hard cap on Blender's private memory so a heavy render fails alone instead of killing the server."""
++    env = os.environ.get("BLENDER_MEM_CAP_MB", "").strip()
++    if env.isdigit():
++        return int(env)
++    if MEM_LIMIT_MB is None:
++        return None
++    return max(256, MEM_LIMIT_MB - self_rss_mb() - 70)
++
++
++MAX_CACHE_BYTES = int(os.environ.get("MAX_CACHE_MB", "400" if LOWMEM else "2048")) * 1024 * 1024
+@@ -53 +98 @@ DEFAULT_BUDGETS: dict[str, Any] = {
+-        "prop": {"max_tris": 4000, "max_draws": 2, "max_tex_px": 1024},
++        "prop": {"max_tris": 4000, "max_draws": 3, "max_tex_px": 1024},
+@@ -83,0 +129,2 @@ class SystemHealth:
++            "mem_limit_mb": MEM_LIMIT_MB,
++            "lowmem": LOWMEM,
+@@ -113 +160 @@ def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+-    keep = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "OMP_NUM_THREADS")
++    keep = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "OMP_NUM_THREADS", "BLENDER_USER_EXTENSIONS")
+@@ -162 +209,4 @@ def run_self_checks() -> SystemHealth:
+-            "mod = addon_utils.enable('io_scene_vrm', default_set=False, persistent=False); "
++            "mod = None\n"
++            "for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):\n"
++            "    mod = addon_utils.enable(n, default_set=False, persistent=False)\n"
++            "    if mod: break\n"
+@@ -170 +220 @@ def run_self_checks() -> SystemHealth:
+-                ok=False, error="io_scene_vrm unavailable; check Blender addons install"
++                ok=False, error="VRM add-on unavailable; check Blender extension install"
+diff --git a/server/git_ops.py b/server/git_ops.py
+index d7fb74a..e8b6558 100644
+--- a/server/git_ops.py
++++ b/server/git_ops.py
+@@ -147,0 +148 @@ def cold_start_workspace() -> dict[str, Any]:
++                    HEALTH.last_autosave = "restored " + datetime.now(timezone.utc).strftime("%H:%M:%SZ")
+diff --git a/server/jobs.py b/server/jobs.py
+index f868930..adac431 100644
+--- a/server/jobs.py
++++ b/server/jobs.py
+@@ -80,0 +81,10 @@ class JobManager:
++    def _evict(self, keep: int = 60) -> None:
++        done = [r for r in self.records.values() if r.state in ("done", "error", "cancelled", "lost")]
++        if len(done) <= keep:
++            return
++        done.sort(key=lambda r: r.finished_at or r.created_at)
++        for r in done[: len(done) - keep]:
++            self.records.pop(r.id, None)
++            self._tasks.pop(r.id, None)
++            (JOBS_DIR / f"{r.id}.json").unlink(missing_ok=True)
++
+@@ -90,0 +101 @@ class JobManager:
++        self._evict()
+diff --git a/server/render_remote.py b/server/render_remote.py
+new file mode 100644
+index 0000000..906d8eb
+--- /dev/null
++++ b/server/render_remote.py
+@@ -0,0 +1,146 @@
++"""Opt-in remote renders on GitHub Actions: push the working tree to a render/<id> branch; the workflow renders and commits results back."""
++from __future__ import annotations
++
++import json
++import os
++import secrets
++import tarfile
++import tempfile
++import time
++from pathlib import Path
++from typing import Any, Callable
++
++from .config import GITHUB_PAT, GITHUB_REPO, WORKSPACE_DIR
++from .git_ops import run_git
++
++REQUEST_REL = ".studio/render_request.json"
++RESULT_REL = ".studio/remote_result.json"
++WORKFLOW_REL = ".github/workflows/render.yml"
++POLL_S = float(os.environ.get("REMOTE_POLL_S", "15"))
++MAX_WAIT_S = float(os.environ.get("REMOTE_MAX_WAIT_S", str(20 * 60)))
++
++Progress = Callable[..., None]
++
++
++def _remote_sha(branch: str) -> str:
++    rc, out = run_git(["ls-remote", "origin", f"refs/heads/{branch}"], timeout=60)
++    if rc != 0 or not out.strip():
++        return ""
++    return out.split()[0]
++
++
++def _push_snapshot(branch: str, rid: str) -> tuple[str, str]:
++    """Commit the working tree plus the request file (temporary index, HEAD untouched) and push it as a new branch."""
++    rc_h, parent = run_git(["rev-parse", "HEAD"])
++    parent_args = ["-p", parent.strip()] if rc_h == 0 and len(parent.strip()) == 40 else []
++    with tempfile.NamedTemporaryFile(prefix="studio_ridx_", delete=False) as tf:
++        tmp_idx = tf.name
++    os.unlink(tmp_idx)
++    env = {"GIT_INDEX_FILE": tmp_idx}
++    try:
++        for args in (["add", "-A"], ["add", "-f", REQUEST_REL]):
++            rc, out = run_git(args, extra_env=env)
++            if rc != 0:
++                return "", out
++        if (WORKSPACE_DIR / ".cache" / "polyhaven").exists():
++            run_git(["add", "-f", ".cache/polyhaven"], extra_env=env)  # ignored by git, but the remote scene needs it
++        rc, tree = run_git(["write-tree"], extra_env=env)
++        if rc != 0:
++            return "", tree
++        rc, commit = run_git(["commit-tree", tree.strip(), *parent_args, "-m", f"remote render {rid}"], extra_env=env)
++        if rc != 0:
++            return "", commit
++        cid = commit.strip()
++        rc, out = run_git(["push", "origin", f"{cid}:refs/heads/{branch}"], timeout=180)
++        if rc != 0:
++            return "", out
++        return cid, ""
++    finally:
++        if os.path.exists(tmp_idx):
++            os.unlink(tmp_idx)
++
++
++def _extract_results(ref: str) -> tuple[bool, str]:
++    """Copy plates/ and the result json from the fetched render branch into the workspace."""
++    paths = []
++    for p in ("plates", RESULT_REL):
++        rc, out = run_git(["ls-tree", "--name-only", ref, "--", p])
++        if rc == 0 and out.strip():
++            paths.append(p)
++    if RESULT_REL not in paths:
++        return False, "render branch has no result file"
++    import subprocess
++    from .git_ops import _git_env
++
++    with tempfile.NamedTemporaryFile(prefix="studio_rarch_", suffix=".tar", delete=False) as tf:
++        tar_path = tf.name
++    try:
++        with open(tar_path, "wb") as fh:
++            r = subprocess.run(
++                ["git", "archive", "--format=tar", ref, "--", *paths],
++                cwd=str(WORKSPACE_DIR), stdout=fh, stderr=subprocess.PIPE, env=_git_env(), timeout=300,
++            )
++        if r.returncode != 0:
++            return False, (r.stderr or b"").decode("utf-8", "ignore")[:200]
++        with tarfile.open(tar_path) as tar:
++            try:
++                tar.extractall(WORKSPACE_DIR, filter="data")
++            except TypeError:  # Python < 3.11.4 has no extraction filters
++                tar.extractall(WORKSPACE_DIR)
++        return True, ""
++    finally:
++        if os.path.exists(tar_path):
++            os.unlink(tar_path)
++
++
++def run_remote_render(params: dict[str, Any], progress: Progress) -> dict[str, Any]:
++    if not (GITHUB_REPO and GITHUB_PAT):
++        return {"ok": False, "err": "no_remote", "msg": "GITHUB_REPO and GITHUB_PAT must be set", "fix": "set both secrets on the host"}
++    if not (WORKSPACE_DIR / WORKFLOW_REL).exists():
++        return {
++            "ok": False, "err": "no_workflow",
++            "msg": f"{WORKFLOW_REL} is missing in the workspace repo",
++            "fix": "add ops/render.yml from the server repo to the workspace repo as .github/workflows/render.yml",
++        }
++    rid = secrets.token_hex(4)
++    branch = f"render/{rid}"
++    req_file = WORKSPACE_DIR / REQUEST_REL
++    req_file.parent.mkdir(parents=True, exist_ok=True)
++    req_file.write_text(json.dumps({"op": "render", **params, "id": rid}), encoding="utf-8")
++    progress(0.05, "pushing scene to GitHub")
++    try:
++        cid, err = _push_snapshot(branch, rid)
++    finally:
++        req_file.unlink(missing_ok=True)
++    if not cid:
++        return {"ok": False, "err": "push_failed", "msg": err[:200]}
++
++    t0 = time.monotonic()
++    done_sha = ""
++    while time.monotonic() - t0 < MAX_WAIT_S:
++        time.sleep(POLL_S)
++        elapsed = time.monotonic() - t0
++        progress(min(0.9, 0.1 + elapsed / 600.0), f"GitHub Actions rendering ({int(elapsed)}s)")
++        sha = _remote_sha(branch)
++        if sha and sha != cid:
++            done_sha = sha
++            break
++    if not done_sha:
++        return {"ok": False, "err": "timeout", "msg": "no result yet; check the Actions tab of the workspace repo", "branch": branch}
++
++    rc, out = run_git(["fetch", "--depth=1", "origin", f"refs/heads/{branch}:refs/remotes/origin/{branch}"], timeout=180)
++    if rc != 0:
++        return {"ok": False, "err": "fetch_failed", "msg": out[:200], "branch": branch}
++    ok, msg = _extract_results(f"origin/{branch}")
++    result: dict[str, Any] = {"ok": False, "err": "no_result", "msg": msg}
++    res_path = WORKSPACE_DIR / RESULT_REL
++    if ok and res_path.exists():
++        try:
++            result = json.loads(res_path.read_text(encoding="utf-8"))
++        except Exception as exc:
++            result = {"ok": False, "err": "bad_result", "msg": str(exc)[:120]}
++        res_path.unlink(missing_ok=True)
++    run_git(["push", "origin", "--delete", branch], timeout=60)
++    run_git(["update-ref", "-d", f"refs/remotes/origin/{branch}"])
++    result["remote"] = "github-actions"
++    return result
+diff --git a/server/tools_assets.py b/server/tools_assets.py
+index b30d375..2d872be 100644
+--- a/server/tools_assets.py
++++ b/server/tools_assets.py
+@@ -220,0 +221,3 @@ def tool_job(op: str = "list", job_id: str = "") -> str:
++        import re as _re
++        if _re.fullmatch(r"[a-z]{4}_[0-9a-f]{8}", job_id or ""):
++            return compact_json({"ok": False, "state": "lost", "err": "unknown id: the server restarted (job records do not survive restarts) or the id is mistyped", "fix": "re-run the job"})
+diff --git a/server/tools_files.py b/server/tools_files.py
+index 531f84d..d5ec526 100644
+--- a/server/tools_files.py
++++ b/server/tools_files.py
+@@ -13,0 +14 @@ from .git_ops import (
++    autosave_now,
+@@ -196,0 +198 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool
++            autosave_now()
+@@ -207,0 +210 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool
++        autosave_now()
+@@ -227,0 +231,2 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool
++        if rc == 0:
++            autosave_now()  # otherwise a crash restore resurrects what the rollback removed
+@@ -235,0 +241,2 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool
++        if rc == 0:
++            autosave_now()
+diff --git a/server/tools_studio.py b/server/tools_studio.py
+index f70d150..0ab6fc2 100644
+--- a/server/tools_studio.py
++++ b/server/tools_studio.py
+@@ -8,0 +9 @@ import re
++import shutil
+@@ -9,0 +11 @@ import subprocess
++import threading
+@@ -24,0 +27,2 @@ from .config import (
++    LOWMEM,
++    LOWMEM_MAX_SIDE,
+@@ -27,0 +32 @@ from .config import (
++    blender_data_cap_mb,
+@@ -79,0 +85,5 @@ def _prefetch_polyhaven_sync(scene_rel: str) -> None:
++_BLENDER_SEM = threading.Semaphore(1)
++OOM_RX = re.compile(r"out of memory|bad_alloc|MemoryError|cannot allocate", re.I)
++LOOK_SYNC_WAIT_S = 25
++
++
+@@ -83,0 +94,14 @@ def _run_blender_sync(
++) -> dict[str, Any]:
++    """One Blender process at a time: two at once is the quickest way to run out of RAM on a small host."""
++    if not _BLENDER_SEM.acquire(timeout=max(1, timeout)):
++        return {"ok": False, "err": "timeout", "msg": "Blender is busy with another job", "fix": "retry shortly or use an async job"}
++    try:
++        return _run_blender_locked(payload, timeout, progress_cb)
++    finally:
++        _BLENDER_SEM.release()
++
++
++def _run_blender_locked(
++    payload: dict[str, Any],
++    timeout: int,
++    progress_cb: Callable[[float, str, float | None], None] | None,
+@@ -94,0 +119,2 @@ def _run_blender_sync(
++    payload.setdefault("lowmem", LOWMEM)
++    payload.setdefault("max_side", LOWMEM_MAX_SIDE)
+@@ -99 +125 @@ def _run_blender_sync(
+-        BLENDER_BIN, "-b", "--factory-startup", "-noaudio", "-t", "2",
++        BLENDER_BIN, "-b", "--factory-startup", "-noaudio", "-t", "1" if payload["lowmem"] else "2",
+@@ -101,0 +128,5 @@ def _run_blender_sync(
++    cap = blender_data_cap_mb()
++    prlimit = shutil.which("prlimit")
++    if cap and prlimit:
++        # kernel-enforced cap on private memory: a heavy render fails alone instead of killing the whole server
++        cmd = [prlimit, f"--data={cap * 1024 * 1024}", "--", *cmd]
+@@ -124 +155,8 @@ def _run_blender_sync(
+-        return {"ok": False, "err": "blender_failed", "msg": format_last_traceback("\n".join(lines)), "fix": "check scene script syntax"}
++        tail = "\n".join(lines)
++        if proc.returncode in (-9, -11, -6) or OOM_RX.search(tail):
++            return {
++                "ok": False, "err": "oom",
++                "msg": f"Blender ran out of memory (cap {cap or 'none'} MB)",
++                "fix": "use a smaller preset, fewer samples, or render(remote=true)",
++            }
++        return {"ok": False, "err": "blender_failed", "msg": format_last_traceback(tail), "fix": "check scene script syntax"}
+@@ -269 +307,20 @@ async def tool_look(
+-    res = await asyncio.to_thread(_run_blender_sync, payload, 180)
++    rec = JOBS.submit("look", _async_look, payload, uses_blender=True)
++    deadline = time.monotonic() + LOOK_SYNC_WAIT_S
++    while rec.state in ("queued", "running") and time.monotonic() < deadline:
++        await asyncio.sleep(0.4)
++    if rec.state in ("queued", "running"):
++        return compact_json({
++            "ok": True, "job_id": rec.id, "state": rec.state,
++            "note": "still running; poll job(op='result', job_id=...), then look(op='view', scene=<result.view>)",
++        }), None
++    res = dict(rec.result or {})
++    if rec.state != "done" or not res.get("ok"):
++        return compact_json(res or {"ok": False, "err": rec.state, "msg": rec.error or rec.note}), None
++    view = res.pop("view", "")
++    jpg_bytes = (WORKSPACE_DIR / view).read_bytes() if view and (WORKSPACE_DIR / view).exists() else None
++    return compact_json(res), jpg_bytes
++
++
++async def _async_look(params: dict[str, Any], progress: Any) -> dict[str, Any]:
++    progress(0.1, "running look")
++    res = await asyncio.to_thread(_run_blender_sync, params, 600, None)
+@@ -271 +328 @@ async def tool_look(
+-        return compact_json(res), None
++        return res
+@@ -273,2 +330,9 @@ async def tool_look(
+-    jpg_bytes = compress_preview_jpeg(Path(img_out), max_side=1024, quality=70) if img_out and Path(img_out).exists() else None
+-    return compact_json(res), jpg_bytes
++    if img_out and Path(img_out).exists():
++        out_dir = CACHE_DIR / "previews"
++        out_dir.mkdir(parents=True, exist_ok=True)
++        dst = out_dir / f"look_{int(time.time() * 1000)}.jpg"
++        dst.write_bytes(compress_preview_jpeg(Path(img_out), max_side=1024, quality=70))
++        for old in sorted(out_dir.glob("look_*.jpg"))[:-20]:
++            old.unlink(missing_ok=True)
++        res["view"] = rel_str(dst)
++    return res
+@@ -284,0 +349,9 @@ async def _async_render(params: dict[str, Any], progress: Any) -> dict[str, Any]
++async def _async_remote_render(params: dict[str, Any], progress: Any) -> dict[str, Any]:
++    from .render_remote import run_remote_render
++
++    res = await asyncio.to_thread(run_remote_render, params, progress)
++    if res.get("ok"):
++        schedule_autosave()
++    return res
++
++
+@@ -298,0 +372 @@ async def tool_render(
++    remote: bool = False,
+@@ -300,2 +374,3 @@ async def tool_render(
+-    if err := _require_blender():
+-        return err
++    if not remote:
++        if err := _require_blender():
++            return err
+@@ -311,0 +387,3 @@ async def tool_render(
++    if remote:
++        rec = JOBS.submit("render", _async_remote_render, params, uses_blender=False)
++        return compact_json({"ok": True, "job_id": rec.id, "state": rec.state, "where": "github-actions"})
+diff --git a/space/Dockerfile b/space/Dockerfile
+index e36eec6..2df38ff 100644
+--- a/space/Dockerfile
++++ b/space/Dockerfile
+@@ -19,0 +20 @@ ENV DEBIAN_FRONTEND=noninteractive \
++    BLENDER_USER_EXTENSIONS=/opt/blender-extensions \
+diff --git a/tests/test_server.py b/tests/test_server.py
+index ef4e091..53e4ad9 100644
+--- a/tests/test_server.py
++++ b/tests/test_server.py
+@@ -186,0 +187,34 @@ class TestPerigeeStudioMCP(unittest.TestCase):
++    def test_10_memory_profile_and_cap(self) -> None:
++        # explicit cap override wins; auto cap leaves room for the server itself
++        os.environ["BLENDER_MEM_CAP_MB"] = "321"
++        self.assertEqual(config.blender_data_cap_mb(), 321)
++        del os.environ["BLENDER_MEM_CAP_MB"]
++        if config.MEM_LIMIT_MB:
++            cap = config.blender_data_cap_mb()
++            self.assertGreaterEqual(cap, 256)
++            self.assertLessEqual(cap, max(256, config.MEM_LIMIT_MB))
++        health = config.HEALTH.to_dict()
++        self.assertIn("lowmem", health)
++        self.assertIn("mem_limit_mb", health)
++
++    def test_11_unknown_job_reports_lost_and_old_jobs_are_evicted(self) -> None:
++        res = json.loads(tools_assets.tool_job("status", "rend_deadbeef"))
++        self.assertEqual(res["state"], "lost")
++        bad = json.loads(tools_assets.tool_job("status", "nonsense"))
++        self.assertEqual(bad["err"], "not_found")
++        mgr = jobs.JobManager()
++        for i in range(70):
++            rec = jobs.JobRecord(id=f"test_{i:08x}", kind="test", state="done", finished_at=float(i + 1))
++            mgr.records[rec.id] = rec
++        mgr._evict(keep=60)
++        self.assertEqual(len(mgr.records), 60)
++        self.assertNotIn("test_00000000", mgr.records)
++        self.assertIn("test_00000045", mgr.records)
++
++    def test_12_remote_render_needs_workflow(self) -> None:
++        from server import render_remote
++        res = render_remote.run_remote_render({"scene": "scenes/x.py"}, lambda *a, **k: None)
++        self.assertFalse(res["ok"])
++        self.assertIn(res["err"], ("no_remote", "no_workflow"))
++
++
