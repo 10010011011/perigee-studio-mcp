@@ -1,0 +1,5 @@
+[
+  {"space": "tencent/Hunyuan3D-2", "api_name": "/shape_generation"},
+  {"space": "JeffreyXiang/TRELLIS", "api_name": "/image_to_3d"},
+  {"space": "stabilityai/TripoSR", "api_name": "/run"}
+]

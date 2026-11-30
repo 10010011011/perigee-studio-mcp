@@ -1,0 +1,201 @@
+"""Configuration, environment secrets, fail-soft health checks, and secret redaction."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+HOME_DIR = Path(os.environ.get("STUDIO_HOME", "/home/user"))
+WORKSPACE_DIR = Path(os.environ.get("WORKSPACE_DIR", str(HOME_DIR / "workspace"))).resolve()
+CACHE_DIR = WORKSPACE_DIR / ".cache"
+STUDIO_DIR = WORKSPACE_DIR / ".studio"
+JOBS_DIR = STUDIO_DIR / "jobs"
+PINS_FILE = STUDIO_DIR / "pins.json"
+REFS_FILE = STUDIO_DIR / "refs.json"
+EXT_CACHE_DIR = CACHE_DIR / "ext"
+SEED_DIR = APP_ROOT / "seed"
+KIT_SRC_DIR = APP_ROOT / "kit"
+GUIDES_DIR = APP_ROOT / "guides"
+BLENDER_DIR = APP_ROOT / "blender"
+WEB_DIR = APP_ROOT / "web"
+
+MCP_TOKEN = os.environ.get("MCP_TOKEN", "").strip()
+GITHUB_PAT = os.environ.get("GITHUB_PAT", "").strip()
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "").strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+GIT_USER_NAME = os.environ.get("GIT_USER_NAME", "PERIGEE Studio").strip() or "PERIGEE Studio"
+GIT_USER_EMAIL = os.environ.get("GIT_USER_EMAIL", "studio@perigee.local").strip() or "studio@perigee.local"
+
+BLENDER_BIN = os.environ.get("BLENDER_BIN", shutil.which("blender") or "/opt/blender/blender")
+NODE_BIN = os.environ.get("NODE_BIN", shutil.which("node") or "node")
+GLTF_TRANSFORM_BIN = os.environ.get("GLTF_TRANSFORM_BIN", shutil.which("gltf-transform") or "gltf-transform")
+RG_BIN = os.environ.get("RG_BIN", shutil.which("rg") or "rg")
+FFMPEG_BIN = os.environ.get("FFMPEG_BIN", shutil.which("ffmpeg") or "ffmpeg")
+TOKTX_BIN = os.environ.get("TOKTX_BIN", shutil.which("toktx") or "toktx")
+
+MAX_CACHE_BYTES = int(os.environ.get("MAX_CACHE_MB", "2048")) * 1024 * 1024
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "100")) * 1024 * 1024
+DEFAULT_MAX_CHARS = 12000
+BLENDER_TIMEOUT_S = int(os.environ.get("BLENDER_TIMEOUT_S", "600"))
+QUICK_LINT_TIMEOUT_S = 20
+AUTOSAVE_DEBOUNCE_S = 60
+
+DEFAULT_BUDGETS: dict[str, Any] = {
+    "commit_max_file_mb": 25,
+    "max_texture_px": 2048,
+    "target_texture_px": 1024,
+    "assets": {
+        "prop": {"max_tris": 4000, "max_draws": 2, "max_tex_px": 1024},
+        "ship": {"max_tris": 25000, "max_draws": 6, "max_tex_px": 1024},
+        "interior": {"max_tris": 60000, "max_draws": 15, "max_tex_px": 2048},
+        "character": {"max_tris": 20000, "max_draws": 5, "max_tex_px": 1024},
+    },
+}
+
+
+@dataclass
+class ComponentStatus:
+    ok: bool
+    version: str = ""
+    error: str = ""
+
+
+@dataclass
+class SystemHealth:
+    components: dict[str, ComponentStatus] = field(default_factory=dict)
+    last_autosave: str = ""
+    autosave_restored: bool = False
+    autosave_restore_msg: str = ""
+
+    def to_dict(self, queue_len: int = 0) -> dict[str, Any]:
+        disk = shutil.disk_usage(WORKSPACE_DIR if WORKSPACE_DIR.exists() else "/")
+        return {
+            "ok": True,
+            "components": {
+                k: {"ok": v.ok, "ver": v.version, **({"err": v.error} if v.error else {})}
+                for k, v in self.components.items()
+            },
+            "disk_free_mb": round(disk.free / (1024 * 1024)),
+            "queue_len": queue_len,
+            "last_autosave": self.last_autosave or "never",
+        }
+
+    def one_line(self) -> str:
+        up = [k for k, v in self.components.items() if v.ok]
+        down = [k for k, v in self.components.items() if not v.ok]
+        return f"ok:{','.join(up)}" + (f" down:{','.join(down)}" if down else "")
+
+
+HEALTH = SystemHealth()
+
+
+def secrets_list() -> list[str]:
+    vals = [MCP_TOKEN, GITHUB_PAT, HF_TOKEN]
+    return [v for v in vals if v and len(v) >= 6]
+
+
+def redact(text: str) -> str:
+    if not text:
+        return text
+    out = text
+    for sec in secrets_list():
+        out = out.replace(sec, "[REDACTED]")
+    return out
+
+
+def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Minimal subprocess env with all secrets removed."""
+    keep = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "OMP_NUM_THREADS")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.setdefault("HOME", str(HOME_DIR))
+    env.setdefault("OMP_NUM_THREADS", "2")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def load_budgets() -> dict[str, Any]:
+    path = WORKSPACE_DIR / "budgets.json"
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            merged = dict(DEFAULT_BUDGETS)
+            merged.update(data)
+            return merged
+        except Exception:
+            pass
+    return dict(DEFAULT_BUDGETS)
+
+
+def _probe_cmd(cmd: list[str], timeout: int = 8) -> ComponentStatus:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=scrubbed_env())
+        out = (r.stdout or r.stderr or "").strip().splitlines()
+        first = out[0][:80] if out else ""
+        if r.returncode == 0:
+            return ComponentStatus(ok=True, version=first)
+        return ComponentStatus(ok=False, error=first or f"exit {r.returncode}")
+    except FileNotFoundError:
+        return ComponentStatus(ok=False, error="not installed")
+    except Exception as exc:
+        return ComponentStatus(ok=False, error=str(exc)[:80])
+
+
+def run_self_checks() -> SystemHealth:
+    HEALTH.components["git"] = _probe_cmd(["git", "--version"])
+    HEALTH.components["rg"] = _probe_cmd([RG_BIN, "--version"])
+    HEALTH.components["ffmpeg"] = _probe_cmd([FFMPEG_BIN, "-version"])
+    HEALTH.components["node"] = _probe_cmd([NODE_BIN, "--version"])
+    HEALTH.components["gltf_transform"] = _probe_cmd([GLTF_TRANSFORM_BIN, "--version"])
+    HEALTH.components["toktx"] = _probe_cmd([TOKTX_BIN, "--version"])
+
+    b_stat = _probe_cmd([BLENDER_BIN, "--version"], timeout=15)
+    HEALTH.components["blender"] = b_stat
+    if b_stat.ok:
+        vrm_expr = (
+            "import addon_utils, sys; "
+            "mod = addon_utils.enable('io_scene_vrm', default_set=False, persistent=False); "
+            "print('vrm_ok' if mod else 'vrm_missing'); sys.exit(0 if mod else 1)"
+        )
+        vrm_stat = _probe_cmd([BLENDER_BIN, "-b", "--factory-startup", "--python-expr", vrm_expr], timeout=25)
+        if vrm_stat.ok and "vrm_ok" in (vrm_stat.version or ""):
+            HEALTH.components["vrm_addon"] = ComponentStatus(ok=True, version="io_scene_vrm enabled")
+        else:
+            HEALTH.components["vrm_addon"] = ComponentStatus(
+                ok=False, error="io_scene_vrm unavailable; check Blender addons install"
+            )
+    else:
+        HEALTH.components["vrm_addon"] = ComponentStatus(ok=False, error="blender unavailable")
+    return HEALTH
+
+
+def enforce_cache_lru() -> None:
+    """Keep .cache under MAX_CACHE_BYTES by evicting oldest files first."""
+    if not CACHE_DIR.exists():
+        return
+    files: list[tuple[float, int, Path]] = []
+    total = 0
+    for p in CACHE_DIR.rglob("*"):
+        if p.is_file():
+            try:
+                st = p.stat()
+                total += st.st_size
+                files.append((st.st_mtime, st.st_size, p))
+            except OSError:
+                pass
+    if total <= MAX_CACHE_BYTES:
+        return
+    files.sort(key=lambda x: x[0])
+    for _, sz, p in files:
+        if total <= MAX_CACHE_BYTES:
+            break
+        try:
+            p.unlink(missing_ok=True)
+            total -= sz
+        except OSError:
+            pass

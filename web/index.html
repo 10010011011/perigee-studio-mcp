@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PERIGEE Studio MCP</title>
+<style>
+  :root{--bg:#0b1120;--card:#111827;--bd:#1f2937;--fg:#f1f5f9;--mut:#94a3b8;--acc:#38bdf8;--warn:#fb923c;--ok:#34d399}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif;padding:12px;max-width:780px;margin-inline:auto}
+  h1{font-size:18px;margin:0 0 10px;display:flex;justify-content:space-between;align-items:center}
+  .tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:12px}
+  button{background:var(--card);color:var(--fg);border:1px solid var(--bd);border-radius:10px;padding:11px 10px;font:inherit;font-weight:600;cursor:pointer}
+  button.active,button.primary{background:var(--acc);color:#04111d;border-color:var(--acc)}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-bottom:12px}
+  .hide{display:none}
+  input[type=text],input[type=file]{width:100%;padding:10px;border-radius:8px;border:1px solid var(--bd);background:#090f1c;color:var(--fg);margin:6px 0}
+  label.chk{display:flex;gap:8px;align-items:center;margin:8px 0;color:var(--mut)}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--bd);font-size:13px}
+  .row:last-child{border-bottom:0}
+  a{color:var(--acc);text-decoration:none;word-break:break-all}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+  .thumb{background:#090f1c;border:1px solid var(--bd);border-radius:8px;overflow:hidden}
+  .thumb img{width:100%;height:130px;object-fit:cover;display:block}
+  .thumb div{padding:6px;font-size:12px;word-break:break-all}
+  .pill{font-size:11px;padding:2px 7px;border-radius:99px;background:#1e293b;color:var(--mut)}
+  .ok{color:var(--ok)} .warn{color:var(--warn)}
+  pre{background:#090f1c;padding:8px;border-radius:8px;overflow:auto;font-size:12px;margin:6px 0 0}
+</style>
+</head>
+<body>
+<h1><span>PERIGEE Studio</span><span id="br" class="pill">loading...</span></h1>
+<div class="tabs">
+  <button class="active" onclick="showTab('upload',this)">Upload</button>
+  <button onclick="showTab('plates',this)">Plates</button>
+  <button onclick="showTab('files',this)">Files</button>
+  <button onclick="showTab('jobs',this)">Jobs</button>
+  <button onclick="showTab('git',this)">Git</button>
+  <button onclick="showTab('health',this)">Health</button>
+</div>
+
+<section id="tab-upload" class="card">
+  <input id="upFiles" type="file" multiple>
+  <input id="upDest" type="text" value="uploads" placeholder="Destination folder (e.g. refs, assets/vrm, uploads)">
+  <label class="chk"><input id="upUnzip" type="checkbox"> Unzip .zip archives after upload</label>
+  <button class="primary" style="width:100%" onclick="doUpload()">Upload to Workspace</button>
+  <pre id="upOut" class="hide"></pre>
+</section>
+
+<section id="tab-plates" class="card hide"><div id="plateGrid" class="grid"></div></section>
+<section id="tab-files" class="card hide"><div id="fileList"></div></section>
+<section id="tab-jobs" class="card hide"><div id="jobList"></div></section>
+
+<section id="tab-git" class="card hide">
+  <div id="gitInfo" class="row"></div>
+  <input id="gitMsg" type="text" placeholder="Optional snapshot commit message">
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:6px">
+    <button class="primary" onclick="gitAct('snapshot')">Snapshot + Push</button>
+    <button onclick="gitAct('push')">Push Only</button>
+  </div>
+  <pre id="gitOut" class="hide"></pre>
+</section>
+
+<section id="tab-health" class="card hide"><div id="healthList"></div></section>
+
+<script>
+const base = location.pathname.replace(/\/$/, "");
+function showTab(id, btn){
+  document.querySelectorAll("section").forEach(s => s.classList.add("hide"));
+  document.querySelectorAll(".tabs button").forEach(b => b.classList.remove("active"));
+  document.getElementById("tab-"+id).classList.remove("hide");
+  btn.classList.add("active");
+}
+async function refresh(){
+  const r = await fetch(base + "/api/state");
+  const d = await r.json();
+  document.getElementById("br").textContent = d.git.branch + (d.git.dirty ? " *" : "");
+  document.getElementById("gitInfo").innerHTML =
+    `<span>Branch: <b>${d.git.branch}</b> ${d.git.dirty ? "(dirty)" : "(clean)"}</span><span class="pill">autosave: ${d.git.autosave}</span>`;
+  document.getElementById("plateGrid").innerHTML = d.plates.length ? d.plates.map(p =>
+    `<div class="thumb"><a href="${base}/api/download?path=${encodeURIComponent(p.path)}" download>`+
+    `<img src="${base}/api/thumb?path=${encodeURIComponent(p.path)}" loading="lazy">`+
+    `<div>${p.path} (${Math.round(p.bytes/1024)}KB)</div></a></div>`
+  ).join("") : "<div class='mut'>No plates rendered yet.</div>";
+  document.getElementById("fileList").innerHTML = d.files.map(f =>
+    `<div class="row"><a href="${base}/api/download?path=${encodeURIComponent(f.path)}" download>${f.path}</a><span class="pill">${Math.round(f.bytes/1024)}KB</span></div>`
+  ).join("");
+  document.getElementById("jobList").innerHTML = d.jobs.length ? d.jobs.map(j =>
+    `<div class="row"><span><b>${j.id}</b> (${j.kind}) ${j.note||""}</span><span class="pill ${j.state==='done'?'ok':'warn'}">${j.state} ${j.pct}%</span></div>`
+  ).join("") : "<div class='mut'>No jobs yet.</div>";
+  const comps = d.health.components || {};
+  document.getElementById("healthList").innerHTML =
+    `<div class="row"><span>Free Disk</span><span class="pill">${d.health.disk_free_mb} MB</span></div>` +
+    Object.entries(comps).map(([k,v]) =>
+      `<div class="row"><span>${k}</span><span class="${v.ok?'ok':'warn'}">${v.ok ? (v.ver||'ok') : (v.err||'down')}</span></div>`
+    ).join("");
+}
+async function doUpload(){
+  const inp = document.getElementById("upFiles");
+  if(!inp.files.length) return;
+  const fd = new FormData();
+  for(const f of inp.files) fd.append("files", f);
+  fd.append("dest", document.getElementById("upDest").value);
+  fd.append("unzip", document.getElementById("upUnzip").checked ? "true" : "false");
+  const out = document.getElementById("upOut");
+  out.classList.remove("hide"); out.textContent = "Uploading...";
+  const r = await fetch(base + "/api/upload", {method:"POST", body:fd});
+  out.textContent = JSON.stringify(await r.json(), null, 2);
+  refresh();
+}
+async function gitAct(op){
+  const out = document.getElementById("gitOut");
+  out.classList.remove("hide"); out.textContent = "Running " + op + "...";
+  const r = await fetch(base + "/api/git", {
+    method:"POST", headers:{"content-type":"application/json"},
+    body:JSON.stringify({op, msg:document.getElementById("gitMsg").value})
+  });
+  out.textContent = await r.text();
+  refresh();
+}
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>

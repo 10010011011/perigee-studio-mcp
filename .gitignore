@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.cache/
+.studio/jobs/
+*.blend
+*.blend1
+scratch/
+.venv/
+venv/
