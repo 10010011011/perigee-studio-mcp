@@ -1,5 +1,6 @@
 # Copy this file to .github/workflows/render.yml in the PRIVATE WORKSPACE repo (not the server repo).
 # The server pushes a render/<id> branch; this workflow renders it with Blender and commits the result back.
+# Branches without a .studio/render_request.json (for example a freshly created branch) are skipped.
 name: Remote render
 
 on:
@@ -17,27 +18,36 @@ jobs:
       - name: Check out workspace
         uses: actions/checkout@v4
 
+      - name: Look for a render request
+        id: req
+        run: |
+          if [ -f .studio/render_request.json ]; then echo "go=yes" >> "$GITHUB_OUTPUT"; else echo "go=no" >> "$GITHUB_OUTPUT"; fi
+
       - name: Check out studio server code
+        if: steps.req.outputs.go == 'yes'
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/perigee-studio-mcp
           path: studio-server
 
       - uses: actions/setup-python@v5
+        if: steps.req.outputs.go == 'yes'
         with:
           python-version: "3.11"
 
       - name: Install Blender (bpy) and helpers
+        if: steps.req.outputs.go == 'yes'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libxkbcommon0 libsm6 libice6 libgomp1
           python -m pip install --quiet bpy==4.5.0 pillow
 
       - name: Render
+        if: steps.req.outputs.go == 'yes'
         run: python studio-server/scripts/remote_render.py
 
       - name: Commit results back to the render branch
-        if: always()
+        if: always() && steps.req.outputs.go == 'yes'
         env:
           BR: ${{ github.ref_name }}
         run: |
