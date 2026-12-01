@@ -3,7 +3,7 @@
   "max_texture_px": 2048,
   "target_texture_px": 1024,
   "assets": {
-    "prop": {"max_tris": 4000, "max_draws": 2, "max_tex_px": 1024},
+    "prop": {"max_tris": 4000, "max_draws": 3, "max_tex_px": 1024},
     "ship": {"max_tris": 25000, "max_draws": 6, "max_tex_px": 1024},
     "interior": {"max_tris": 60000, "max_draws": 15, "max_tex_px": 2048},
     "character": {"max_tris": 20000, "max_draws": 5, "max_tex_px": 1024}

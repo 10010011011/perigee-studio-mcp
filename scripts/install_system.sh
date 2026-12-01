@@ -44,11 +44,31 @@ tar -xJf /tmp/blender.tar.xz -C /opt/blender --strip-components=1
 rm -f /tmp/blender.tar.xz /tmp/blender.sha256
 "/opt/blender/${BLENDER_MAJOR}/python/bin/python3.11" -m pip install --no-cache-dir Pillow==10.4.0
 
-# VRM Add-on for Blender (fail-soft)
+# VRM Add-on (fail-soft). Blender 4.2+ ships it ONLY on extensions.blender.org; the GitHub tags are notice-only stubs.
+export BLENDER_USER_EXTENSIONS="/opt/blender-extensions"
+mkdir -p "${BLENDER_USER_EXTENSIONS}"
 (
-  curl -fsSL "https://github.com/saturday06/VRM-Addon-for-Blender/archive/refs/tags/${VRM_ADDON_VER}.tar.gz" -o /tmp/vrm.tar.gz
-  mkdir -p /tmp/vrm_src
-  tar -xzf /tmp/vrm.tar.gz -C /tmp/vrm_src --strip-components=1
-  cp -r /tmp/vrm_src/src/io_scene_vrm "/opt/blender/${BLENDER_MAJOR}/scripts/addons_core/io_scene_vrm"
-  rm -rf /tmp/vrm.tar.gz /tmp/vrm_src
+  curl -fsSL "https://extensions.blender.org/api/v1/extensions/?blender_version=${BLENDER_VER}" -o /tmp/ext_index.json
+  VRM_URL="$(python3 -c "
+import json
+d = json.load(open('/tmp/ext_index.json'))
+print(next((e['archive_url'] for e in d.get('data', []) if e.get('id') == 'vrm'), ''))
+")"
+  [ -n "${VRM_URL}" ]
+  curl -fsSL "${VRM_URL}" -o /tmp/vrm_ext.zip
+  for repo in blender_org user_default; do
+    mkdir -p "${BLENDER_USER_EXTENSIONS}/${repo}/vrm"
+    unzip -q -o /tmp/vrm_ext.zip -d "${BLENDER_USER_EXTENSIONS}/${repo}/vrm"
+  done
+  chmod -R a+rwX "${BLENDER_USER_EXTENSIONS}"
+  rm -f /tmp/ext_index.json /tmp/vrm_ext.zip
+  # build-time check: log which module name actually enables
+  "/opt/blender/blender" -b --factory-startup --python-expr "
+import addon_utils
+for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):
+    if addon_utils.enable(n, default_set=False, persistent=False):
+        print('VRM_OK', n); break
+else:
+    print('VRM_NOT_ENABLED')
+" 2>&1 | grep -E "VRM_OK|VRM_NOT_ENABLED" || true
 ) || echo "WARN: VRM add-on install skipped"

@@ -17,6 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     STUDIO_HOME=/home/user \
     WORKSPACE_DIR=/home/user/workspace \
     BLENDER_BIN=/opt/blender/blender \
+    BLENDER_USER_EXTENSIONS=/opt/blender-extensions \
     PATH="/opt/blender:/opt/node/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

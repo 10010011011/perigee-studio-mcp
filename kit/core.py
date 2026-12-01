@@ -150,7 +150,10 @@ class StudioKit:
         parent_name = to.split(".", 1)[0]
         self.attached_pairs.append((cobj.name, parent_name))
         if parent:
-            cobj.parent = self._resolve_obj(parent_name)
+            pobj = self._resolve_obj(parent_name)
+            cobj.parent = pobj
+            # keep world position: without this the child shifts by the parent's own offset
+            cobj.matrix_parent_inverse = pobj.matrix_world.inverted()
         return cobj
 
     def snap_to_ground(self, part: str | bpy.types.Object, z: float = 0.0) -> bpy.types.Object:

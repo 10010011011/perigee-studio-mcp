@@ -44,8 +44,10 @@ def turntable(kit: Any, subject: bpy.types.Object, frames: int = 24, name: str =
 
 def ensure_vrm_addon() -> bool:
     """Explicitly enable io_scene_vrm at runtime because --factory-startup disables add-ons."""
-    mod = addon_utils.enable("io_scene_vrm", default_set=False, persistent=False)
-    return mod is not None
+    for name in ("bl_ext.blender_org.vrm", "bl_ext.user_default.vrm", "io_scene_vrm"):  # 4.2+ extension name first, legacy second
+        if addon_utils.enable(name, default_set=False, persistent=False) is not None:
+            return True
+    return False
 
 
 def load_vrm(kit: Any, rel_path: str, name: str = "character") -> bpy.types.Object:

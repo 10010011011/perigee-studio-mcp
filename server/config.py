@@ -38,7 +38,52 @@ RG_BIN = os.environ.get("RG_BIN", shutil.which("rg") or "rg")
 FFMPEG_BIN = os.environ.get("FFMPEG_BIN", shutil.which("ffmpeg") or "ffmpeg")
 TOKTX_BIN = os.environ.get("TOKTX_BIN", shutil.which("toktx") or "toktx")
 
-MAX_CACHE_BYTES = int(os.environ.get("MAX_CACHE_MB", "2048")) * 1024 * 1024
+def _detect_mem_limit_mb() -> int | None:
+    """Container RAM limit in MB: MEM_LIMIT_MB override, cgroup v2/v1, or Render's 512 MB free tier."""
+    env = os.environ.get("MEM_LIMIT_MB", "").strip()
+    if env.isdigit():
+        return int(env)
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(p).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if raw.isdigit():
+            mb = int(raw) // (1024 * 1024)
+            if 64 <= mb < 262144:
+                return mb
+    if os.environ.get("RENDER", "").strip().lower() == "true":
+        return 512
+    return None
+
+
+MEM_LIMIT_MB = _detect_mem_limit_mb()
+_LOW_ENV = os.environ.get("LOWMEM", "").strip().lower()
+LOWMEM = _LOW_ENV in ("1", "true", "yes") or (_LOW_ENV == "" and MEM_LIMIT_MB is not None and MEM_LIMIT_MB < 1800)
+LOWMEM_MAX_SIDE = int(os.environ.get("LOWMEM_MAX_SIDE", "1024"))
+
+
+def self_rss_mb() -> int:
+    try:
+        for ln in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("VmRSS:"):
+                return int(ln.split()[1]) // 1024
+    except Exception:
+        pass
+    return 120
+
+
+def blender_data_cap_mb() -> int | None:
+    """Hard cap on Blender's private memory so a heavy render fails alone instead of killing the server."""
+    env = os.environ.get("BLENDER_MEM_CAP_MB", "").strip()
+    if env.isdigit():
+        return int(env)
+    if MEM_LIMIT_MB is None:
+        return None
+    return max(256, MEM_LIMIT_MB - self_rss_mb() - 70)
+
+
+MAX_CACHE_BYTES = int(os.environ.get("MAX_CACHE_MB", "400" if LOWMEM else "2048")) * 1024 * 1024
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "100")) * 1024 * 1024
 DEFAULT_MAX_CHARS = 12000
 BLENDER_TIMEOUT_S = int(os.environ.get("BLENDER_TIMEOUT_S", "600"))
@@ -50,7 +95,7 @@ DEFAULT_BUDGETS: dict[str, Any] = {
     "max_texture_px": 2048,
     "target_texture_px": 1024,
     "assets": {
-        "prop": {"max_tris": 4000, "max_draws": 2, "max_tex_px": 1024},
+        "prop": {"max_tris": 4000, "max_draws": 3, "max_tex_px": 1024},
         "ship": {"max_tris": 25000, "max_draws": 6, "max_tex_px": 1024},
         "interior": {"max_tris": 60000, "max_draws": 15, "max_tex_px": 2048},
         "character": {"max_tris": 20000, "max_draws": 5, "max_tex_px": 1024},
@@ -81,6 +126,8 @@ class SystemHealth:
                 for k, v in self.components.items()
             },
             "disk_free_mb": round(disk.free / (1024 * 1024)),
+            "mem_limit_mb": MEM_LIMIT_MB,
+            "lowmem": LOWMEM,
             "queue_len": queue_len,
             "last_autosave": self.last_autosave or "never",
         }
@@ -110,7 +157,7 @@ def redact(text: str) -> str:
 
 def scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """Minimal subprocess env with all secrets removed."""
-    keep = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "OMP_NUM_THREADS")
+    keep = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "OMP_NUM_THREADS", "BLENDER_USER_EXTENSIONS")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.setdefault("HOME", str(HOME_DIR))
     env.setdefault("OMP_NUM_THREADS", "2")
@@ -159,7 +206,10 @@ def run_self_checks() -> SystemHealth:
     if b_stat.ok:
         vrm_expr = (
             "import addon_utils, sys; "
-            "mod = addon_utils.enable('io_scene_vrm', default_set=False, persistent=False); "
+            "mod = None\n"
+            "for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):\n"
+            "    mod = addon_utils.enable(n, default_set=False, persistent=False)\n"
+            "    if mod: break\n"
             "print('vrm_ok' if mod else 'vrm_missing'); sys.exit(0 if mod else 1)"
         )
         vrm_stat = _probe_cmd([BLENDER_BIN, "-b", "--factory-startup", "--python-expr", vrm_expr], timeout=25)
@@ -167,7 +217,7 @@ def run_self_checks() -> SystemHealth:
             HEALTH.components["vrm_addon"] = ComponentStatus(ok=True, version="io_scene_vrm enabled")
         else:
             HEALTH.components["vrm_addon"] = ComponentStatus(
-                ok=False, error="io_scene_vrm unavailable; check Blender addons install"
+                ok=False, error="VRM add-on unavailable; check Blender extension install"
             )
     else:
         HEALTH.components["vrm_addon"] = ComponentStatus(ok=False, error="blender unavailable")

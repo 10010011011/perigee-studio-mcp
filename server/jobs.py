@@ -78,6 +78,16 @@ class JobManager:
                 pass
         return lost
 
+    def _evict(self, keep: int = 60) -> None:
+        done = [r for r in self.records.values() if r.state in ("done", "error", "cancelled", "lost")]
+        if len(done) <= keep:
+            return
+        done.sort(key=lambda r: r.finished_at or r.created_at)
+        for r in done[: len(done) - keep]:
+            self.records.pop(r.id, None)
+            self._tasks.pop(r.id, None)
+            (JOBS_DIR / f"{r.id}.json").unlink(missing_ok=True)
+
     def queue_length(self) -> int:
         return sum(1 for r in self.records.values() if r.state in ("queued", "running"))
 
@@ -88,6 +98,7 @@ class JobManager:
         params: dict[str, Any],
         uses_blender: bool = True,
     ) -> JobRecord:
+        self._evict()
         jid = f"{kind[:4]}_{secrets.token_hex(4)}"
         rec = JobRecord(id=jid, kind=kind, state="queued", note="queued")
         self.records[jid] = rec

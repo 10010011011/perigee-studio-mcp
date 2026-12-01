@@ -184,5 +184,39 @@ class TestPerigeeStudioMCP(unittest.TestCase):
         self.assertNotIn("ghp_super_secret", config.redact("leak ghp_super_secret_do_not_leak_123456"))
 
 
+    def test_10_memory_profile_and_cap(self) -> None:
+        # explicit cap override wins; auto cap leaves room for the server itself
+        os.environ["BLENDER_MEM_CAP_MB"] = "321"
+        self.assertEqual(config.blender_data_cap_mb(), 321)
+        del os.environ["BLENDER_MEM_CAP_MB"]
+        if config.MEM_LIMIT_MB:
+            cap = config.blender_data_cap_mb()
+            self.assertGreaterEqual(cap, 256)
+            self.assertLessEqual(cap, max(256, config.MEM_LIMIT_MB))
+        health = config.HEALTH.to_dict()
+        self.assertIn("lowmem", health)
+        self.assertIn("mem_limit_mb", health)
+
+    def test_11_unknown_job_reports_lost_and_old_jobs_are_evicted(self) -> None:
+        res = json.loads(tools_assets.tool_job("status", "rend_deadbeef"))
+        self.assertEqual(res["state"], "lost")
+        bad = json.loads(tools_assets.tool_job("status", "nonsense"))
+        self.assertEqual(bad["err"], "not_found")
+        mgr = jobs.JobManager()
+        for i in range(70):
+            rec = jobs.JobRecord(id=f"test_{i:08x}", kind="test", state="done", finished_at=float(i + 1))
+            mgr.records[rec.id] = rec
+        mgr._evict(keep=60)
+        self.assertEqual(len(mgr.records), 60)
+        self.assertNotIn("test_00000000", mgr.records)
+        self.assertIn("test_00000045", mgr.records)
+
+    def test_12_remote_render_needs_workflow(self) -> None:
+        from server import render_remote
+        res = render_remote.run_remote_render({"scene": "scenes/x.py"}, lambda *a, **k: None)
+        self.assertFalse(res["ok"])
+        self.assertIn(res["err"], ("no_remote", "no_workflow"))
+
+
 if __name__ == "__main__":
     unittest.main()

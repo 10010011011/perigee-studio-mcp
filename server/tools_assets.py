@@ -218,6 +218,9 @@ def tool_job(op: str = "list", job_id: str = "") -> str:
         return compact_json({"ok": True, "jobs": JOBS.list_recent(15)})
     rec = JOBS.get(job_id)
     if not rec:
+        import re as _re
+        if _re.fullmatch(r"[a-z]{4}_[0-9a-f]{8}", job_id or ""):
+            return compact_json({"ok": False, "state": "lost", "err": "unknown id: the server restarted (job records do not survive restarts) or the id is mistyped", "fix": "re-run the job"})
         return err_json("not_found", f"unknown job_id: {job_id}")
     if op == "status":
         return compact_json({"ok": True, **rec.summary(JOBS.queue_pos(job_id))})

@@ -145,6 +145,7 @@ def cold_start_workspace() -> dict[str, Any]:
                 if rc_co == 0:
                     HEALTH.autosave_restored = True
                     HEALTH.autosave_restore_msg = f"restored working tree from wip/{br}"
+                    HEALTH.last_autosave = "restored " + datetime.now(timezone.utc).strftime("%H:%M:%SZ")
                     info["restored_wip"] = True
 
     info["seeded"] = seed_workspace_if_missing()

@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import threading
 import time
 from io import BytesIO
 from pathlib import Path
@@ -22,9 +24,12 @@ from .config import (
     CACHE_DIR,
     FFMPEG_BIN,
     HEALTH,
+    LOWMEM,
+    LOWMEM_MAX_SIDE,
     QUICK_LINT_TIMEOUT_S,
     REFS_FILE,
     WORKSPACE_DIR,
+    blender_data_cap_mb,
     enforce_cache_lru,
     load_budgets,
     scrubbed_env,
@@ -77,10 +82,29 @@ def _prefetch_polyhaven_sync(scene_rel: str) -> None:
             pass
 
 
+_BLENDER_SEM = threading.Semaphore(1)
+OOM_RX = re.compile(r"out of memory|bad_alloc|MemoryError|cannot allocate", re.I)
+LOOK_SYNC_WAIT_S = 25
+
+
 def _run_blender_sync(
     payload: dict[str, Any],
     timeout: int = BLENDER_TIMEOUT_S,
     progress_cb: Callable[[float, str, float | None], None] | None = None,
+) -> dict[str, Any]:
+    """One Blender process at a time: two at once is the quickest way to run out of RAM on a small host."""
+    if not _BLENDER_SEM.acquire(timeout=max(1, timeout)):
+        return {"ok": False, "err": "timeout", "msg": "Blender is busy with another job", "fix": "retry shortly or use an async job"}
+    try:
+        return _run_blender_locked(payload, timeout, progress_cb)
+    finally:
+        _BLENDER_SEM.release()
+
+
+def _run_blender_locked(
+    payload: dict[str, Any],
+    timeout: int,
+    progress_cb: Callable[[float, str, float | None], None] | None,
 ) -> dict[str, Any]:
     if payload.get("scene"):
         _prefetch_polyhaven_sync(payload["scene"])
@@ -92,13 +116,20 @@ def _run_blender_sync(
     payload["cache_dir"] = str(CACHE_DIR)
     payload["budgets"] = load_budgets()
     payload["result_path"] = str(res_file)
+    payload.setdefault("lowmem", LOWMEM)
+    payload.setdefault("max_side", LOWMEM_MAX_SIDE)
     req_file.write_text(json.dumps(payload), encoding="utf-8")
 
     t0 = time.monotonic()
     cmd = [
-        BLENDER_BIN, "-b", "--factory-startup", "-noaudio", "-t", "2",
+        BLENDER_BIN, "-b", "--factory-startup", "-noaudio", "-t", "1" if payload["lowmem"] else "2",
         "--python-exit-code", "1", "--python", str(RUNNER_SCRIPT), "--", str(req_file),
     ]
+    cap = blender_data_cap_mb()
+    prlimit = shutil.which("prlimit")
+    if cap and prlimit:
+        # kernel-enforced cap on private memory: a heavy render fails alone instead of killing the whole server
+        cmd = [prlimit, f"--data={cap * 1024 * 1024}", "--", *cmd]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=scrubbed_env())
     lines: list[str] = []
     try:
@@ -121,7 +152,14 @@ def _run_blender_sync(
         proc.wait(timeout=10)
         if res_file.exists():
             return json.loads(res_file.read_text(encoding="utf-8"))
-        return {"ok": False, "err": "blender_failed", "msg": format_last_traceback("\n".join(lines)), "fix": "check scene script syntax"}
+        tail = "\n".join(lines)
+        if proc.returncode in (-9, -11, -6) or OOM_RX.search(tail):
+            return {
+                "ok": False, "err": "oom",
+                "msg": f"Blender ran out of memory (cap {cap or 'none'} MB)",
+                "fix": "use a smaller preset, fewer samples, or render(remote=true)",
+            }
+        return {"ok": False, "err": "blender_failed", "msg": format_last_traceback(tail), "fix": "check scene script syntax"}
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -266,17 +304,52 @@ async def tool_look(
         "overlays": overlays, "ref_path": resolved_ref, "diff_mode": diff_mode,
         "clip": clip, "frames": max(2, min(frames, 12)), "frame": frame,
     }
-    res = await asyncio.to_thread(_run_blender_sync, payload, 180)
-    if not res.get("ok"):
-        return compact_json(res), None
-    img_out = res.pop("preview_path", "")
-    jpg_bytes = compress_preview_jpeg(Path(img_out), max_side=1024, quality=70) if img_out and Path(img_out).exists() else None
+    rec = JOBS.submit("look", _async_look, payload, uses_blender=True)
+    deadline = time.monotonic() + LOOK_SYNC_WAIT_S
+    while rec.state in ("queued", "running") and time.monotonic() < deadline:
+        await asyncio.sleep(0.4)
+    if rec.state in ("queued", "running"):
+        return compact_json({
+            "ok": True, "job_id": rec.id, "state": rec.state,
+            "note": "still running; poll job(op='result', job_id=...), then look(op='view', scene=<result.view>)",
+        }), None
+    res = dict(rec.result or {})
+    if rec.state != "done" or not res.get("ok"):
+        return compact_json(res or {"ok": False, "err": rec.state, "msg": rec.error or rec.note}), None
+    view = res.pop("view", "")
+    jpg_bytes = (WORKSPACE_DIR / view).read_bytes() if view and (WORKSPACE_DIR / view).exists() else None
     return compact_json(res), jpg_bytes
+
+
+async def _async_look(params: dict[str, Any], progress: Any) -> dict[str, Any]:
+    progress(0.1, "running look")
+    res = await asyncio.to_thread(_run_blender_sync, params, 600, None)
+    if not res.get("ok"):
+        return res
+    img_out = res.pop("preview_path", "")
+    if img_out and Path(img_out).exists():
+        out_dir = CACHE_DIR / "previews"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dst = out_dir / f"look_{int(time.time() * 1000)}.jpg"
+        dst.write_bytes(compress_preview_jpeg(Path(img_out), max_side=1024, quality=70))
+        for old in sorted(out_dir.glob("look_*.jpg"))[:-20]:
+            old.unlink(missing_ok=True)
+        res["view"] = rel_str(dst)
+    return res
 
 
 async def _async_render(params: dict[str, Any], progress: Any) -> dict[str, Any]:
     progress(0.05, "starting cycles render")
     res = await asyncio.to_thread(_run_blender_sync, {"op": "render", **params}, BLENDER_TIMEOUT_S, progress)
+    if res.get("ok"):
+        schedule_autosave()
+    return res
+
+
+async def _async_remote_render(params: dict[str, Any], progress: Any) -> dict[str, Any]:
+    from .render_remote import run_remote_render
+
+    res = await asyncio.to_thread(run_remote_render, params, progress)
     if res.get("ok"):
         schedule_autosave()
     return res
@@ -296,9 +369,11 @@ async def tool_render(
     fps: int = 12,
     package: str = "atlas",
     transparent: bool = False,
+    remote: bool = False,
 ) -> str:
-    if err := _require_blender():
-        return err
+    if not remote:
+        if err := _require_blender():
+            return err
     try:
         sc_rel = rel_str(safe_path(scene, allow_missing=False))
     except Exception as exc:
@@ -309,5 +384,8 @@ async def tool_render(
         "clip": clip, "frame_range": frame_range, "every": max(1, every), "fps": max(1, min(fps, 60)),
         "package": package, "transparent": transparent, "ffmpeg": FFMPEG_BIN,
     }
+    if remote:
+        rec = JOBS.submit("render", _async_remote_render, params, uses_blender=False)
+        return compact_json({"ok": True, "job_id": rec.id, "state": rec.state, "where": "github-actions"})
     rec = JOBS.submit("render", _async_render, params, uses_blender=True)
     return compact_json({"ok": True, "job_id": rec.id, "state": rec.state, "qpos": JOBS.queue_pos(rec.id)})

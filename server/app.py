@@ -138,15 +138,16 @@ async def look(
     return [summary, Image(data=jpg, format="jpeg")] if jpg is not None else summary
 
 
-@mcp.tool(description="Async Cycles CPU render for final 2D plates, passes, or animated clips and sprite sheets.")
+@mcp.tool(description="Async Cycles CPU render for final 2D plates, passes, or animated clips and sprite sheets. remote=true renders on GitHub Actions (more RAM) when the host is too small.")
 async def render(
     scene: str, cam: str = "all", preset: str = "plate_mobile", samples: int = 48, look: str = "clean_studio",
     safe_zone: bool = False, passes: str = "", clip: str = "", frame_range: str = "", every: int = 1,
-    fps: int = 12, package: str = "atlas", transparent: bool = False,
+    fps: int = 12, package: str = "atlas", transparent: bool = False, remote: bool = False,
 ) -> str:
     return await tool_render(
         scene=scene, cam=cam, preset=preset, samples=samples, look=look, safe_zone=safe_zone,
-        passes=passes, clip=clip, frame_range=frame_range, every=every, fps=fps, package=package, transparent=transparent,
+        passes=passes, clip=clip, frame_range=frame_range, every=every, fps=fps, package=package,
+        transparent=transparent, remote=remote,
     )
 
 

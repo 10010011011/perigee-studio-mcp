@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import random
+import re
 import sys
 import traceback
 from pathlib import Path
@@ -35,6 +36,28 @@ def configure_cycles_cpu(samples: int = 16) -> None:
         pass
     sc.cycles.seed = 42
     sc.cycles.use_animated_seed = False
+
+
+def apply_runtime_profile(req: dict[str, Any]) -> None:
+    """Low-memory profile: OIDN denoising is the big RAM spike (about 0.5-1 GB), so skip it on small hosts."""
+    if not req.get("lowmem"):
+        return
+    sc = bpy.context.scene
+    if sc.render.engine == "CYCLES":
+        sc.cycles.use_denoising = False
+        sc.cycles.use_auto_tile = True
+        sc.cycles.tile_size = 128
+    sc.render.threads_mode = "FIXED"
+    sc.render.threads = 1
+    sc.render.use_persistent_data = False
+
+
+def prune_stale_blends(blends_dir: Path, stem: str, keep_hash: str) -> None:
+    """Each scene edit changes the hash; drop older cached .blend/manifest files for the same scene."""
+    rx = re.compile(rf"{re.escape(stem)}_[0-9a-f]{{16}}\.(blend|blend1|manifest\.json)")
+    for old in blends_dir.iterdir():
+        if rx.fullmatch(old.name) and keep_hash not in old.name:
+            old.unlink(missing_ok=True)
 
 
 def compute_scene_hash(scene_path: Path, workspace: Path) -> str:
@@ -89,6 +112,7 @@ def build_or_load_scene(req: dict[str, Any]) -> dict[str, Any]:
     configure_cycles_cpu(16)
     bpy.ops.wm.save_as_mainfile(filepath=str(blend_file))
     manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+    prune_stale_blends(blends_dir, scene_path.stem, h)
     return manifest
 
 
@@ -101,6 +125,7 @@ def main() -> None:
     res_path = Path(req["result_path"])
     try:
         manifest = build_or_load_scene(req)
+        apply_runtime_profile(req)
         op = req["op"]
         if op == "lint":
             out = lint_ops.run_lint(req, manifest)

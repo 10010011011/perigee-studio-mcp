@@ -46,3 +46,9 @@ pinned: false
 6. `look(op="sheet", scene="scenes/crate_demo.py", shade="clay")` — Verify 4-up clay contact sheet image renders in Claude.
 7. `look(op="zoom", scene="scenes/crate_demo.py", target="crate_latch", shade="full")` — Verify 100% close-up detail crop.
 8. `render(scene="scenes/crate_demo.py", cam="hero", preset="square_512", samples=24, safe_zone=true)` followed by `job(op="status", job_id=...)` and `job(op="result", job_id=...)` — Verify async Cycles render lands in `plates/crate_demo/`.
+
+## Small hosts (Render free, 512 MB)
+
+- The server detects its RAM limit and switches to **low-memory mode**: OIDN denoising off (it needs 0.5-1 GB), one render thread, long side capped at 1024 px. Blender also runs under a kernel memory cap, so a heavy render returns `err: oom` instead of crashing the server. Check `/health` for `mem_limit_mb` and `lowmem`.
+- Only one Blender process runs at a time; slow `look` ops move to jobs automatically.
+- `render(remote=true)` uses GitHub Actions for heavy renders; setup is in `guides/troubleshooting.md`.

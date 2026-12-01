@@ -11,6 +11,7 @@ import httpx
 
 from .config import DEFAULT_MAX_CHARS, WORKSPACE_DIR
 from .git_ops import (
+    autosave_now,
     _ACTIVE_BRANCH_FILE,
     check_commit_guard,
     current_branch,
@@ -194,6 +195,7 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool 
         rc, out = run_git(["checkout", name])
         if rc == 0:
             _ACTIVE_BRANCH_FILE.write_text(name, encoding="utf-8")
+            autosave_now()
         return compact_json({"ok": rc == 0, "branch": current_branch(), "out": out[:200]})
     if op in ("commit", "snapshot"):
         if not force:
@@ -205,6 +207,7 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool 
         rc, out = run_git(["commit", "-m", cmsg])
         if rc != 0 and "nothing to commit" not in out:
             return err_json("commit_err", out)
+        autosave_now()
         pushed = ""
         if op == "snapshot":
             rc_p, out_p = run_git(["push", "-u", "origin", current_branch()], timeout=90)
@@ -225,6 +228,8 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool 
             return err_json("protected", "cannot reset main directly", "switch to an exp/ branch")
         target = ref or "HEAD~1"
         rc, out = run_git(["reset", "--hard", target])
+        if rc == 0:
+            autosave_now()  # otherwise a crash restore resurrects what the rollback removed
         return compact_json({"ok": rc == 0, "branch": br, "reset_to": target, "out": out[:200]})
     if op == "merge":
         br = current_branch()
@@ -233,5 +238,7 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool 
         if not name:
             return err_json("bad_args", "source branch name required")
         rc, out = run_git(["merge", "--no-ff", name, "-m", f"merge {name} into {br}"])
+        if rc == 0:
+            autosave_now()
         return compact_json({"ok": rc == 0, "out": out[:300]})
     return err_json("bad_op", f"unknown git op: {op}", "use status|diff|branch|switch|commit|push|snapshot|log|rollback|merge")

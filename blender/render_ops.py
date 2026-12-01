@@ -99,6 +99,11 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
     ws = Path(req["workspace"])
     scene_name = manifest.get("scene_name", Path(req["scene"]).stem)
     w, h = _parse_res(req.get("preset", "plate_mobile"))
+    low = bool(req.get("lowmem"))
+    max_side = int(req.get("max_side") or 0)
+    if low and max_side and max(w, h) > max_side:
+        k = max_side / float(max(w, h))
+        w, h = max(2, int(w * k) // 2 * 2), max(2, int(h * k) // 2 * 2)
     samples = int(req.get("samples", 48))
     look = req.get("look") or manifest.get("look", "clean_studio")
     transparent = bool(req.get("transparent", False))
@@ -108,9 +113,9 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
     sc.render.engine = "CYCLES"
     sc.cycles.device = "CPU"
     sc.render.threads_mode = "FIXED"
-    sc.render.threads = 2
+    sc.render.threads = 1 if low else 2
     sc.cycles.samples = samples
-    sc.cycles.use_denoising = True
+    sc.cycles.use_denoising = not low
     sc.cycles.seed = 42
     sc.cycles.use_animated_seed = False
     sc.render.resolution_x = w
@@ -223,6 +228,7 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
         **({"safe_zones": guides} if guides else {}),
         "res": f"{w}x{h}",
         "samples": samples,
+        **({"lowmem": "capped res, denoise off (small host)"} if low else {}),
         "look": look,
         "sec": round(time.time() - t0, 1),
     }

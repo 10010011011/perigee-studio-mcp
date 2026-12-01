@@ -7,6 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     STUDIO_HOME=/home/user \
     WORKSPACE_DIR=/home/user/workspace \
     BLENDER_BIN=/opt/blender/blender \
+    BLENDER_USER_EXTENSIONS=/opt/blender-extensions \
     PATH="/opt/blender:/opt/node/bin:${PATH}"
 
 COPY scripts/install_system.sh /tmp/install_system.sh
