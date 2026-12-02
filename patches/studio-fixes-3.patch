@@ -1,0 +1,209 @@
+diff --git a/blender/look_ops.py b/blender/look_ops.py
+index c1c9eaf..9dc7159 100644
+--- a/blender/look_ops.py
++++ b/blender/look_ops.py
+@@ -15,4 +15,53 @@ from PIL import Image, ImageDraw
+-def _scene_bounds(target_name: str = "") -> tuple[Vector, Vector]:
+-    objs = [bpy.data.objects[target_name]] if target_name and target_name in bpy.data.objects else [
+-        o for o in bpy.data.objects if o.type == "MESH" and not o.hide_render
+-    ]
++class TargetError(ValueError):
++    """Raised when a look target does not name anything in the scene."""
++
++
++def _meshes_under(obj: bpy.types.Object) -> list[bpy.types.Object]:
++    out: list[bpy.types.Object] = []
++    stack = [obj]
++    while stack:
++        o = stack.pop()
++        if o.type == "MESH":
++            out.append(o)
++        stack.extend(o.children)
++    return out
++
++
++def _collection_meshes(col: bpy.types.Collection) -> list[bpy.types.Object]:
++    seen: dict[str, bpy.types.Object] = {}
++    for o in col.all_objects:
++        for m in _meshes_under(o):
++            seen[m.name] = m
++    return list(seen.values())
++
++
++def _resolve_target(name: str) -> tuple[list[bpy.types.Object], list[str]]:
++    """Mesh objects for a target: object (with its children), collection, case-insensitive name, or substring match."""
++    if not name:
++        return [o for o in bpy.data.objects if o.type == "MESH" and not o.hide_render], []
++    objs, cols = bpy.data.objects, bpy.data.collections
++    hits: list[tuple[str, list[bpy.types.Object]]] = []
++    if name in objs:
++        hits = [(name, _meshes_under(objs[name]))]
++    elif name in cols:
++        hits = [(name + "/", _collection_meshes(cols[name]))]
++    else:
++        low = name.lower()
++        exact = [(o.name, _meshes_under(o)) for o in objs if o.name.lower() == low]
++        exact += [(c.name + "/", _collection_meshes(c)) for c in cols if c.name.lower() == low]
++        if exact:
++            hits = exact
++        else:
++            hits = [(o.name, _meshes_under(o)) for o in objs if low in o.name.lower() and not o.name.startswith("_")]
++            hits += [(c.name + "/", _collection_meshes(c)) for c in cols if low in c.name.lower()]
++    meshes: dict[str, bpy.types.Object] = {}
++    for _, ms in hits:
++        for m in ms:
++            meshes[m.name] = m
++    if not meshes:
++        avail = sorted({o.name for o in objs if o.type == "MESH" and not o.name.startswith("_")} | {c.name + "/" for c in cols})
++        raise TargetError(f"no object or collection matches '{name}'. available: {', '.join(avail[:30])}")
++    return list(meshes.values()), [h[0] for h in hits][:8]
++
++
++def _bounds_of(objs: list[bpy.types.Object]) -> tuple[Vector, Vector]:
+@@ -20,0 +70 @@ def _scene_bounds(target_name: str = "") -> tuple[Vector, Vector]:
++    bpy.context.view_layer.update()
+@@ -26,0 +77,10 @@ def _scene_bounds(target_name: str = "") -> tuple[Vector, Vector]:
++def _scene_bounds(target_name: str = "") -> tuple[Vector, Vector]:
++    return _bounds_of(_resolve_target(target_name)[0])
++
++
++def _fit_distance(radius: float, lens: float, sensor: float = 36.0, margin: float = 1.15) -> float:
++    """Camera distance at which a sphere of `radius` fits the (square) frame for the given lens."""
++    half = math.atan((sensor * 0.5) / max(1.0, lens))
++    return radius / math.sin(half) * margin
++
++
+@@ -76,0 +137,3 @@ def _temp_cam(name: str, loc: Vector, target: Vector, lens: float = 38.0) -> bpy
++    dist = max(1e-3, (loc - target).length)
++    cd.clip_start = max(0.0005, dist * 0.02)
++    cd.clip_end = max(100.0, dist * 20.0)
+@@ -96 +159 @@ def _run_sheet(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+-    rad = max(0.3, (mx - mn).length * 0.5)
++    rad = max(0.02, (mx - mn).length * 0.5)
+@@ -126 +189,2 @@ def _run_zoom(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+-    mn, mx = _scene_bounds(target)
++    meshes, matched = _resolve_target(target)
++    mn, mx = _bounds_of(meshes)
+@@ -128 +192 @@ def _run_zoom(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+-    rad = max(0.15, (mx - mn).length * 0.5)
++    rad = max(0.01, (mx - mn).length * 0.5)
+@@ -129,0 +194,3 @@ def _run_zoom(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
++    lens = cam.data.lens if cam is not None else 50.0
++    sensor = cam.data.sensor_width if cam is not None else 36.0
++    dist = _fit_distance(rad, lens, sensor)
+@@ -131 +198,2 @@ def _run_zoom(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+-        cam = _temp_cam("_ZoomCam", ctr + Vector((rad * 1.6, -rad * 1.8, rad * 0.9)), ctr, lens=50.0)
++        direction = Vector((1.6, -1.8, 0.9)).normalized()
++        cam = _temp_cam("_ZoomCam", ctr + direction * dist, ctr, lens=lens)
+@@ -132,0 +201,5 @@ def _run_zoom(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
++        direction = cam.location - ctr
++        direction = direction.normalized() if direction.length > 1e-6 else Vector((1.6, -1.8, 0.9)).normalized()
++        cam.location = ctr + direction * dist
++        cam.data.clip_start = max(0.0005, dist * 0.02)
++        cam.data.clip_end = max(cam.data.clip_end, dist * 20.0)
+@@ -136 +209,8 @@ def _run_zoom(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+-    return {"ok": True, "op": "zoom", "target": target or "all", "sec": round(time.time() - t0, 1), "preview_path": str(out)}
++    size = mx - mn
++    res: dict[str, Any] = {
++        "ok": True, "op": "zoom", "target": target or "all", "size_m": [round(size.x, 3), round(size.y, 3), round(size.z, 3)],
++        "sec": round(time.time() - t0, 1), "preview_path": str(out),
++    }
++    if matched:
++        res["matched"] = matched
++    return res
+@@ -293,0 +374,7 @@ def run_look(mode: str, req: dict[str, Any], manifest: dict[str, Any]) -> dict[s
++    try:
++        return _dispatch_look(mode, req, manifest, out_dir)
++    except TargetError as exc:
++        return {"ok": False, "err": "bad_target", "msg": str(exc)[:400], "fix": "pass an object or collection name from the list, or leave target empty for the whole scene"}
++
++
++def _dispatch_look(mode: str, req: dict[str, Any], manifest: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+diff --git a/ops/render.yml b/ops/render.yml
+index 45a9339..05e318d 100644
+--- a/ops/render.yml
++++ b/ops/render.yml
+@@ -37,0 +38,7 @@ jobs:
++      - name: Cache pip downloads (the bpy wheel is large)
++        if: steps.req.outputs.go == 'yes'
++        uses: actions/cache@v4
++        with:
++          path: ~/.cache/pip
++          key: pip-bpy-4.5.0-py311-v1
++
+diff --git a/server/config.py b/server/config.py
+index 0af08e2..26672f8 100644
+--- a/server/config.py
++++ b/server/config.py
+@@ -242,0 +243,25 @@ def _probe_cmd(cmd: list[str], timeout: int = 8) -> ComponentStatus:
++def _probe_vrm() -> ComponentStatus:
++    """Enable the VRM add-on in a throwaway Blender. Scans every output line: Blender prints a banner before our marker."""
++    expr = (
++        "import addon_utils, sys; "
++        "mod = None\n"
++        "for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):\n"
++        "    mod = addon_utils.enable(n, default_set=False, persistent=False)\n"
++        "    if mod: break\n"
++        "print('vrm_ok' if mod else 'vrm_missing'); sys.exit(0 if mod else 1)"
++    )
++    try:
++        r = subprocess.run(
++            [BLENDER_BIN, "-b", "--factory-startup", "--python-expr", expr],
++            capture_output=True, text=True, timeout=90, env=scrubbed_env(),
++        )
++    except subprocess.TimeoutExpired:
++        return ComponentStatus(ok=False, error="VRM probe timed out (slow host), not proof it is missing; retry orient(check=true)")
++    except Exception as exc:
++        return ComponentStatus(ok=False, error=str(exc)[:80])
++    lines = [ln.strip() for ln in ((r.stdout or "") + "\n" + (r.stderr or "")).splitlines()]
++    if "vrm_ok" in lines:
++        return ComponentStatus(ok=True, version="io_scene_vrm enabled")
++    return ComponentStatus(ok=False, error="VRM add-on unavailable; check Blender extension install")
++
++
+@@ -251 +276 @@ def run_self_checks() -> SystemHealth:
+-    b_stat = _probe_cmd([BLENDER_BIN, "--version"], timeout=15)
++    b_stat = _probe_cmd([BLENDER_BIN, "--version"], timeout=30)
+@@ -253,18 +278 @@ def run_self_checks() -> SystemHealth:
+-    if b_stat.ok:
+-        vrm_expr = (
+-            "import addon_utils, sys; "
+-            "mod = None\n"
+-            "for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):\n"
+-            "    mod = addon_utils.enable(n, default_set=False, persistent=False)\n"
+-            "    if mod: break\n"
+-            "print('vrm_ok' if mod else 'vrm_missing'); sys.exit(0 if mod else 1)"
+-        )
+-        vrm_stat = _probe_cmd([BLENDER_BIN, "-b", "--factory-startup", "--python-expr", vrm_expr], timeout=25)
+-        if vrm_stat.ok and "vrm_ok" in (vrm_stat.version or ""):
+-            HEALTH.components["vrm_addon"] = ComponentStatus(ok=True, version="io_scene_vrm enabled")
+-        else:
+-            HEALTH.components["vrm_addon"] = ComponentStatus(
+-                ok=False, error="VRM add-on unavailable; check Blender extension install"
+-            )
+-    else:
+-        HEALTH.components["vrm_addon"] = ComponentStatus(ok=False, error="blender unavailable")
++    HEALTH.components["vrm_addon"] = _probe_vrm() if b_stat.ok else ComponentStatus(ok=False, error="blender unavailable")
+diff --git a/tests/test_server.py b/tests/test_server.py
+index 85ac540..e913f1f 100644
+--- a/tests/test_server.py
++++ b/tests/test_server.py
+@@ -239,0 +240,18 @@ class TestPerigeeStudioMCP(unittest.TestCase):
++    def test_15_vrm_probe_ignores_blender_banner_and_flags_timeouts(self) -> None:
++        import subprocess
++        from unittest import mock
++
++        class _R:
++            def __init__(self, out: str) -> None:
++                self.stdout, self.stderr, self.returncode = out, "", 0
++
++        banner = "Blender 4.5.14 LTS (hash abc built 2026-01-01)\nRead prefs: x\n"
++        with mock.patch.object(subprocess, "run", return_value=_R(banner + "vrm_ok\n")):
++            self.assertTrue(config._probe_vrm().ok)
++        with mock.patch.object(subprocess, "run", return_value=_R(banner + "vrm_missing\n")):
++            self.assertFalse(config._probe_vrm().ok)
++        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("blender", 90)):
++            res = config._probe_vrm()
++        self.assertFalse(res.ok)
++        self.assertIn("timed out", res.error)
++

@@ -1,0 +1,40 @@
+# One-time patch applier: verifies patches/*.patch against its .sha256, applies it, commits, and removes the patch files.
+name: Apply patch
+
+on:
+  push:
+    branches: [main]
+    paths: ["patches/*.patch"]
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify, apply, commit
+        run: |
+          git config user.name "patch-bot"
+          git config user.email "patch-bot@users.noreply.github.com"
+          fail() {
+            echo "$1" > patches/failure.txt
+            git add -f patches/failure.txt
+            git commit -qm "patch failed: $1"
+            git push origin HEAD:main
+            exit 1
+          }
+          for f in patches/*.patch; do
+            sha256sum -c "${f%.patch}.sha256" || fail "checksum mismatch for $f"
+            git apply --unidiff-zero --check "$f" || fail "patch does not apply: $f"
+          done
+          for f in patches/*.patch; do
+            git apply --unidiff-zero "$f"
+          done
+          python3 -m py_compile server/config.py blender/look_ops.py || fail "py_compile failed"
+          rm -rf patches
+          git add -A
+          git commit -qm "Apply patch: fix look zoom framing and bad targets, robust VRM health probe, pip cache in render template"
+          git push origin HEAD:main
