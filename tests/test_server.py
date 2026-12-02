@@ -237,6 +237,24 @@ class TestPerigeeStudioMCP(unittest.TestCase):
             self.assertEqual(res["err"], "refused")
         self.assertEqual(tools_assets.check_glb_budget.__defaults__, ("prop",))
 
+    def test_15_vrm_probe_ignores_blender_banner_and_flags_timeouts(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        class _R:
+            def __init__(self, out: str) -> None:
+                self.stdout, self.stderr, self.returncode = out, "", 0
+
+        banner = "Blender 4.5.14 LTS (hash abc built 2026-01-01)\nRead prefs: x\n"
+        with mock.patch.object(subprocess, "run", return_value=_R(banner + "vrm_ok\n")):
+            self.assertTrue(config._probe_vrm().ok)
+        with mock.patch.object(subprocess, "run", return_value=_R(banner + "vrm_missing\n")):
+            self.assertFalse(config._probe_vrm().ok)
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("blender", 90)):
+            res = config._probe_vrm()
+        self.assertFalse(res.ok)
+        self.assertIn("timed out", res.error)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,16 +12,76 @@ from mathutils import Vector
 from PIL import Image, ImageDraw
 
 
-def _scene_bounds(target_name: str = "") -> tuple[Vector, Vector]:
-    objs = [bpy.data.objects[target_name]] if target_name and target_name in bpy.data.objects else [
-        o for o in bpy.data.objects if o.type == "MESH" and not o.hide_render
-    ]
+class TargetError(ValueError):
+    """Raised when a look target does not name anything in the scene."""
+
+
+def _meshes_under(obj: bpy.types.Object) -> list[bpy.types.Object]:
+    out: list[bpy.types.Object] = []
+    stack = [obj]
+    while stack:
+        o = stack.pop()
+        if o.type == "MESH":
+            out.append(o)
+        stack.extend(o.children)
+    return out
+
+
+def _collection_meshes(col: bpy.types.Collection) -> list[bpy.types.Object]:
+    seen: dict[str, bpy.types.Object] = {}
+    for o in col.all_objects:
+        for m in _meshes_under(o):
+            seen[m.name] = m
+    return list(seen.values())
+
+
+def _resolve_target(name: str) -> tuple[list[bpy.types.Object], list[str]]:
+    """Mesh objects for a target: object (with its children), collection, case-insensitive name, or substring match."""
+    if not name:
+        return [o for o in bpy.data.objects if o.type == "MESH" and not o.hide_render], []
+    objs, cols = bpy.data.objects, bpy.data.collections
+    hits: list[tuple[str, list[bpy.types.Object]]] = []
+    if name in objs:
+        hits = [(name, _meshes_under(objs[name]))]
+    elif name in cols:
+        hits = [(name + "/", _collection_meshes(cols[name]))]
+    else:
+        low = name.lower()
+        exact = [(o.name, _meshes_under(o)) for o in objs if o.name.lower() == low]
+        exact += [(c.name + "/", _collection_meshes(c)) for c in cols if c.name.lower() == low]
+        if exact:
+            hits = exact
+        else:
+            hits = [(o.name, _meshes_under(o)) for o in objs if low in o.name.lower() and not o.name.startswith("_")]
+            hits += [(c.name + "/", _collection_meshes(c)) for c in cols if low in c.name.lower()]
+    meshes: dict[str, bpy.types.Object] = {}
+    for _, ms in hits:
+        for m in ms:
+            meshes[m.name] = m
+    if not meshes:
+        avail = sorted({o.name for o in objs if o.type == "MESH" and not o.name.startswith("_")} | {c.name + "/" for c in cols})
+        raise TargetError(f"no object or collection matches '{name}'. available: {', '.join(avail[:30])}")
+    return list(meshes.values()), [h[0] for h in hits][:8]
+
+
+def _bounds_of(objs: list[bpy.types.Object]) -> tuple[Vector, Vector]:
     if not objs:
         return Vector((-1, -1, 0)), Vector((1, 1, 1))
+    bpy.context.view_layer.update()
     pts = [o.matrix_world @ Vector(c) for o in objs for c in o.bound_box]
     mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
     mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
     return mn, mx
+
+
+def _scene_bounds(target_name: str = "") -> tuple[Vector, Vector]:
+    return _bounds_of(_resolve_target(target_name)[0])
+
+
+def _fit_distance(radius: float, lens: float, sensor: float = 36.0, margin: float = 1.15) -> float:
+    """Camera distance at which a sphere of `radius` fits the (square) frame for the given lens."""
+    half = math.atan((sensor * 0.5) / max(1.0, lens))
+    return radius / math.sin(half) * margin
 
 
 def _aim(cam: bpy.types.Object, target: Vector) -> None:
@@ -74,6 +134,9 @@ def _render_view(cam: bpy.types.Object, out_path: Path, w: int, h: int, samples:
 def _temp_cam(name: str, loc: Vector, target: Vector, lens: float = 38.0) -> bpy.types.Object:
     cd = bpy.data.cameras.new(name)
     cd.lens = lens
+    dist = max(1e-3, (loc - target).length)
+    cd.clip_start = max(0.0005, dist * 0.02)
+    cd.clip_end = max(100.0, dist * 20.0)
     co = bpy.data.objects.new(name, cd)
     co.location = loc
     bpy.context.scene.collection.objects.link(co)
@@ -93,7 +156,7 @@ def _run_sheet(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     _apply_clay_override(req.get("shade", "clay") == "clay")
     mn, mx = _scene_bounds(req.get("target", ""))
     ctr = (mn + mx) * 0.5
-    rad = max(0.3, (mx - mn).length * 0.5)
+    rad = max(0.02, (mx - mn).length * 0.5)
     dist = rad * 2.7
     views = [
         ("Front", ctr + Vector((0, -dist, 0))),
@@ -123,17 +186,34 @@ def _run_zoom(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     bpy.context.scene.frame_set(int(req.get("frame", 1)))
     _apply_clay_override(req.get("shade", "full") == "clay")
     target = req.get("target", "")
-    mn, mx = _scene_bounds(target)
+    meshes, matched = _resolve_target(target)
+    mn, mx = _bounds_of(meshes)
     ctr = (mn + mx) * 0.5
-    rad = max(0.15, (mx - mn).length * 0.5)
+    rad = max(0.01, (mx - mn).length * 0.5)
     cam = bpy.data.objects.get(req.get("cam", "")) if req.get("cam") else None
+    lens = cam.data.lens if cam is not None else 50.0
+    sensor = cam.data.sensor_width if cam is not None else 36.0
+    dist = _fit_distance(rad, lens, sensor)
     if cam is None:
-        cam = _temp_cam("_ZoomCam", ctr + Vector((rad * 1.6, -rad * 1.8, rad * 0.9)), ctr, lens=50.0)
+        direction = Vector((1.6, -1.8, 0.9)).normalized()
+        cam = _temp_cam("_ZoomCam", ctr + direction * dist, ctr, lens=lens)
     else:
+        direction = cam.location - ctr
+        direction = direction.normalized() if direction.length > 1e-6 else Vector((1.6, -1.8, 0.9)).normalized()
+        cam.location = ctr + direction * dist
+        cam.data.clip_start = max(0.0005, dist * 0.02)
+        cam.data.clip_end = max(cam.data.clip_end, dist * 20.0)
         _aim(cam, ctr)
     out = out_dir / "zoom.png"
     _render_view(cam, out, 640, 640, samples=24)
-    return {"ok": True, "op": "zoom", "target": target or "all", "sec": round(time.time() - t0, 1), "preview_path": str(out)}
+    size = mx - mn
+    res: dict[str, Any] = {
+        "ok": True, "op": "zoom", "target": target or "all", "size_m": [round(size.x, 3), round(size.y, 3), round(size.z, 3)],
+        "sec": round(time.time() - t0, 1), "preview_path": str(out),
+    }
+    if matched:
+        res["matched"] = matched
+    return res
 
 
 def _run_cam(req: dict[str, Any], out_dir: Path) -> dict[str, Any]:
@@ -291,6 +371,13 @@ def _run_motion(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]
 def run_look(mode: str, req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
     out_dir = Path(req["cache_dir"]) / "look_tmp"
     out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _dispatch_look(mode, req, manifest, out_dir)
+    except TargetError as exc:
+        return {"ok": False, "err": "bad_target", "msg": str(exc)[:400], "fix": "pass an object or collection name from the list, or leave target empty for the whole scene"}
+
+
+def _dispatch_look(mode: str, req: dict[str, Any], manifest: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     if mode == "sheet":
         return _run_sheet(req, out_dir)
     if mode == "zoom":

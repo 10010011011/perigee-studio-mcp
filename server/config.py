@@ -240,6 +240,31 @@ def _probe_cmd(cmd: list[str], timeout: int = 8) -> ComponentStatus:
         return ComponentStatus(ok=False, error=str(exc)[:80])
 
 
+def _probe_vrm() -> ComponentStatus:
+    """Enable the VRM add-on in a throwaway Blender. Scans every output line: Blender prints a banner before our marker."""
+    expr = (
+        "import addon_utils, sys; "
+        "mod = None\n"
+        "for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):\n"
+        "    mod = addon_utils.enable(n, default_set=False, persistent=False)\n"
+        "    if mod: break\n"
+        "print('vrm_ok' if mod else 'vrm_missing'); sys.exit(0 if mod else 1)"
+    )
+    try:
+        r = subprocess.run(
+            [BLENDER_BIN, "-b", "--factory-startup", "--python-expr", expr],
+            capture_output=True, text=True, timeout=90, env=scrubbed_env(),
+        )
+    except subprocess.TimeoutExpired:
+        return ComponentStatus(ok=False, error="VRM probe timed out (slow host), not proof it is missing; retry orient(check=true)")
+    except Exception as exc:
+        return ComponentStatus(ok=False, error=str(exc)[:80])
+    lines = [ln.strip() for ln in ((r.stdout or "") + "\n" + (r.stderr or "")).splitlines()]
+    if "vrm_ok" in lines:
+        return ComponentStatus(ok=True, version="io_scene_vrm enabled")
+    return ComponentStatus(ok=False, error="VRM add-on unavailable; check Blender extension install")
+
+
 def run_self_checks() -> SystemHealth:
     HEALTH.components["git"] = _probe_cmd(["git", "--version"])
     HEALTH.components["rg"] = _probe_cmd([RG_BIN, "--version"])
@@ -248,26 +273,9 @@ def run_self_checks() -> SystemHealth:
     HEALTH.components["gltf_transform"] = _probe_cmd([GLTF_TRANSFORM_BIN, "--version"])
     HEALTH.components["toktx"] = _probe_cmd([TOKTX_BIN, "--version"])
 
-    b_stat = _probe_cmd([BLENDER_BIN, "--version"], timeout=15)
+    b_stat = _probe_cmd([BLENDER_BIN, "--version"], timeout=30)
     HEALTH.components["blender"] = b_stat
-    if b_stat.ok:
-        vrm_expr = (
-            "import addon_utils, sys; "
-            "mod = None\n"
-            "for n in ('bl_ext.blender_org.vrm', 'bl_ext.user_default.vrm', 'io_scene_vrm'):\n"
-            "    mod = addon_utils.enable(n, default_set=False, persistent=False)\n"
-            "    if mod: break\n"
-            "print('vrm_ok' if mod else 'vrm_missing'); sys.exit(0 if mod else 1)"
-        )
-        vrm_stat = _probe_cmd([BLENDER_BIN, "-b", "--factory-startup", "--python-expr", vrm_expr], timeout=25)
-        if vrm_stat.ok and "vrm_ok" in (vrm_stat.version or ""):
-            HEALTH.components["vrm_addon"] = ComponentStatus(ok=True, version="io_scene_vrm enabled")
-        else:
-            HEALTH.components["vrm_addon"] = ComponentStatus(
-                ok=False, error="VRM add-on unavailable; check Blender extension install"
-            )
-    else:
-        HEALTH.components["vrm_addon"] = ComponentStatus(ok=False, error="blender unavailable")
+    HEALTH.components["vrm_addon"] = _probe_vrm() if b_stat.ok else ComponentStatus(ok=False, error="blender unavailable")
     return HEALTH
 
 

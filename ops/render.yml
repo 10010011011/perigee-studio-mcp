@@ -35,6 +35,13 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Cache pip downloads (the bpy wheel is large)
+        if: steps.req.outputs.go == 'yes'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-bpy-4.5.0-py311-v1
+
       - name: Install Blender (bpy) and helpers
         if: steps.req.outputs.go == 'yes'
         run: |
