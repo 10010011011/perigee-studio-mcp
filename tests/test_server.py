@@ -185,17 +185,21 @@ class TestPerigeeStudioMCP(unittest.TestCase):
 
 
     def test_10_memory_profile_and_cap(self) -> None:
-        # explicit cap override wins; auto cap leaves room for the server itself
+        # the kernel cap is opt-in; the RSS watchdog limit leaves room for the server itself
         os.environ["BLENDER_MEM_CAP_MB"] = "321"
         self.assertEqual(config.blender_data_cap_mb(), 321)
         del os.environ["BLENDER_MEM_CAP_MB"]
+        self.assertIsNone(config.blender_data_cap_mb())
+        os.environ["BLENDER_RSS_CAP_MB"] = "300"
+        self.assertEqual(config.blender_rss_cap_mb(), 300)
+        del os.environ["BLENDER_RSS_CAP_MB"]
         if config.MEM_LIMIT_MB:
-            cap = config.blender_data_cap_mb()
-            self.assertGreaterEqual(cap, 256)
-            self.assertLessEqual(cap, max(256, config.MEM_LIMIT_MB))
+            cap = config.blender_rss_cap_mb()
+            self.assertGreaterEqual(cap, 200)
+            self.assertLessEqual(cap, max(200, config.MEM_LIMIT_MB))
         health = config.HEALTH.to_dict()
-        self.assertIn("lowmem", health)
-        self.assertIn("mem_limit_mb", health)
+        for key in ("lowmem", "mem_limit_mb", "lowcpu", "cpu_limit"):
+            self.assertIn(key, health)
 
     def test_11_unknown_job_reports_lost_and_old_jobs_are_evicted(self) -> None:
         res = json.loads(tools_assets.tool_job("status", "rend_deadbeef"))
@@ -216,6 +220,22 @@ class TestPerigeeStudioMCP(unittest.TestCase):
         res = render_remote.run_remote_render({"scene": "scenes/x.py"}, lambda *a, **k: None)
         self.assertFalse(res["ok"])
         self.assertIn(res["err"], ("no_remote", "no_workflow"))
+
+
+    def test_13_orient_skips_unchanged_claude_md(self) -> None:
+        first = tools_repo.tool_orient()
+        self.assertEqual(len(first["claude_md_sha"]), 8)
+        again = tools_repo.tool_orient(known=first["claude_md_sha"])
+        self.assertEqual(again["claude_md"], "unchanged")
+        other = tools_repo.tool_orient(known="deadbeef")
+        self.assertEqual(other["claude_md"], first["claude_md"])
+
+    def test_14_branch_delete_guards_and_budget_type(self) -> None:
+        from server.tools_files import tool_git
+        for bad in ("main", "wip/main", ""):
+            res = json.loads(tool_git("delete_branch", name=bad))
+            self.assertEqual(res["err"], "refused")
+        self.assertEqual(tools_assets.check_glb_budget.__defaults__, ("prop",))
 
 
 if __name__ == "__main__":

@@ -22,6 +22,11 @@ MAX_WAIT_S = float(os.environ.get("REMOTE_MAX_WAIT_S", str(20 * 60)))
 Progress = Callable[..., None]
 
 
+def remote_ready() -> bool:
+    """True when remote renders can work: GitHub credentials plus the workflow file in the workspace repo."""
+    return bool(GITHUB_REPO and GITHUB_PAT and (WORKSPACE_DIR / WORKFLOW_REL).exists())
+
+
 def _remote_sha(branch: str) -> str:
     rc, out = run_git(["ls-remote", "origin", f"refs/heads/{branch}"], timeout=60)
     if rc != 0 or not out.strip():

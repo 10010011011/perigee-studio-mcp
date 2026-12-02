@@ -74,7 +74,7 @@ def tool_files(op: str, src: str = "", dst: str = "", url: str = "", overwrite: 
             a, b = safe_path(src, allow_missing=False), safe_path(dst)
             b.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(a), str(b))
-            schedule_autosave()
+            autosave_now()
             return compact_json({"ok": True, "mv": f"{rel_str(a)}->{rel_str(b)}"})
         if op == "cp":
             a, b = safe_path(src, allow_missing=False), safe_path(dst)
@@ -93,7 +93,7 @@ def tool_files(op: str, src: str = "", dst: str = "", url: str = "", overwrite: 
                 shutil.rmtree(a)
             else:
                 a.unlink()
-            schedule_autosave()
+            autosave_now()  # a debounced save lets a crash restore bring the file back
             return compact_json({"ok": True, "rm": rel_str(a)})
         if op == "zip":
             a, b = safe_path(src, allow_missing=False), safe_path(dst or f"{Path(src).name}.zip")
@@ -189,6 +189,14 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool 
         if rc == 0:
             _ACTIVE_BRANCH_FILE.write_text(bname, encoding="utf-8")
         return compact_json({"ok": rc == 0, "branch": bname, "out": out[:200]})
+    if op == "delete_branch":
+        if not name or name in ("main", "master") or name.startswith("wip/"):
+            return err_json("refused", "cannot delete main or wip branches")
+        if name == current_branch():
+            return err_json("refused", "switch to another branch first")
+        rc, out = run_git(["branch", "-D", name])
+        rc2, out2 = run_git(["push", "origin", "--delete", name], timeout=60)
+        return compact_json({"ok": rc == 0 or rc2 == 0, "local": rc == 0, "remote": rc2 == 0, "out": (out2 if rc2 else out)[:160]})
     if op == "switch":
         if not name:
             return err_json("bad_args", "branch name required")
@@ -241,4 +249,4 @@ def tool_git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool 
         if rc == 0:
             autosave_now()
         return compact_json({"ok": rc == 0, "out": out[:300]})
-    return err_json("bad_op", f"unknown git op: {op}", "use status|diff|branch|switch|commit|push|snapshot|log|rollback|merge")
+    return err_json("bad_op", f"unknown git op: {op}", "use status|diff|branch|switch|commit|push|snapshot|log|rollback|merge|delete_branch")

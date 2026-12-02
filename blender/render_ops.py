@@ -228,7 +228,7 @@ def run_render(req: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
         **({"safe_zones": guides} if guides else {}),
         "res": f"{w}x{h}",
         "samples": samples,
-        **({"lowmem": "capped res, denoise off (small host)"} if low else {}),
+        **({"lowmem": "denoise off, size capped (small host)"} if low else {}),
         "look": look,
         "sec": round(time.time() - t0, 1),
     }

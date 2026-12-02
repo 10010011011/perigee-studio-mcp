@@ -60,27 +60,72 @@ def _detect_mem_limit_mb() -> int | None:
 MEM_LIMIT_MB = _detect_mem_limit_mb()
 _LOW_ENV = os.environ.get("LOWMEM", "").strip().lower()
 LOWMEM = _LOW_ENV in ("1", "true", "yes") or (_LOW_ENV == "" and MEM_LIMIT_MB is not None and MEM_LIMIT_MB < 1800)
-LOWMEM_MAX_SIDE = int(os.environ.get("LOWMEM_MAX_SIDE", "1024"))
+LOWMEM_MAX_SIDE = int(os.environ.get("LOWMEM_MAX_SIDE", "1280"))
+
+
+def proc_mem_mb(pid: str | int = "self") -> int:
+    """Non-reclaimable memory of a process (RssAnon + RssShmem); file-backed library pages can be dropped, so they are ignored."""
+    try:
+        anon = vm = 0
+        for ln in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            key = ln.split(":")[0]
+            if key in ("RssAnon", "RssShmem"):
+                anon += int(ln.split()[1])
+            elif key == "VmRSS":
+                vm = int(ln.split()[1])
+        return (anon or vm) // 1024
+    except Exception:
+        return 0
 
 
 def self_rss_mb() -> int:
-    try:
-        for ln in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
-            if ln.startswith("VmRSS:"):
-                return int(ln.split()[1]) // 1024
-    except Exception:
-        pass
-    return 120
+    return proc_mem_mb("self") or 120
 
 
 def blender_data_cap_mb() -> int | None:
-    """Hard cap on Blender's private memory so a heavy render fails alone instead of killing the server."""
+    """Optional kernel cap (prlimit --data) on Blender's private memory; off unless BLENDER_MEM_CAP_MB is set."""
     env = os.environ.get("BLENDER_MEM_CAP_MB", "").strip()
+    return int(env) if env.isdigit() else None
+
+
+def blender_rss_cap_mb() -> int | None:
+    """Watchdog limit on Blender's real memory: RAM limit minus the server itself minus a safety margin."""
+    env = os.environ.get("BLENDER_RSS_CAP_MB", "").strip()
     if env.isdigit():
         return int(env)
     if MEM_LIMIT_MB is None:
         return None
-    return max(256, MEM_LIMIT_MB - self_rss_mb() - 70)
+    return max(200, MEM_LIMIT_MB - self_rss_mb() - 60)
+
+
+def _detect_cpu_limit() -> float | None:
+    """CPU limit in cores: CPU_LIMIT override, cgroup v2/v1 quota, or the Render free-tier default."""
+    env = os.environ.get("CPU_LIMIT", "").strip()
+    try:
+        if env:
+            return float(env)
+    except ValueError:
+        pass
+    try:
+        parts = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="utf-8").split()
+        if len(parts) == 2 and parts[0].isdigit() and int(parts[1]) > 0:
+            return round(int(parts[0]) / int(parts[1]), 3)
+    except Exception:
+        pass
+    try:
+        q = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text(encoding="utf-8"))
+        p = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text(encoding="utf-8"))
+        if q > 0 and p > 0:
+            return round(q / p, 3)
+    except Exception:
+        pass
+    if os.environ.get("RENDER", "").strip().lower() == "true" and MEM_LIMIT_MB == 512:
+        return 0.15
+    return None
+
+
+CPU_LIMIT = _detect_cpu_limit()
+LOWCPU = CPU_LIMIT is not None and CPU_LIMIT < 0.5
 
 
 MAX_CACHE_BYTES = int(os.environ.get("MAX_CACHE_MB", "400" if LOWMEM else "2048")) * 1024 * 1024
@@ -128,6 +173,8 @@ class SystemHealth:
             "disk_free_mb": round(disk.free / (1024 * 1024)),
             "mem_limit_mb": MEM_LIMIT_MB,
             "lowmem": LOWMEM,
+            "cpu_limit": CPU_LIMIT,
+            "lowcpu": LOWCPU,
             "queue_len": queue_len,
             "last_autosave": self.last_autosave or "never",
         }

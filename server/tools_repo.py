@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -59,11 +60,12 @@ def _count_live_exts() -> int:
     return n
 
 
-def tool_orient(check: bool = False) -> dict[str, Any]:
+def tool_orient(check: bool = False, known: str = "") -> dict[str, Any]:
     if check:
         run_self_checks()
     claude_md = WORKSPACE_DIR / "CLAUDE.md"
     claude_txt = claude_md.read_text(encoding="utf-8", errors="replace")[:4000] if claude_md.exists() else ""
+    claude_sha = hashlib.sha256(claude_txt.encode("utf-8")).hexdigest()[:8]
     out: dict[str, Any] = {
         "ok": True,
         "branch": current_branch(),
@@ -74,7 +76,8 @@ def tool_orient(check: bool = False) -> dict[str, Any]:
         "next_plan": _next_plan_stage(),
         "jobs": [j for j in JOBS.list_recent(8) if j["state"] in ("queued", "running", "done")][:5],
         "live_exts": _count_live_exts(),
-        "claude_md": claude_txt,
+        "claude_md_sha": claude_sha,
+        "claude_md": "unchanged" if known and known == claude_sha else claude_txt,
     }
     if HEALTH.autosave_restored:
         out["recovered"] = HEALTH.autosave_restore_msg

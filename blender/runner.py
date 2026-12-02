@@ -40,13 +40,13 @@ def configure_cycles_cpu(samples: int = 16) -> None:
 
 def apply_runtime_profile(req: dict[str, Any]) -> None:
     """Low-memory profile: OIDN denoising is the big RAM spike (about 0.5-1 GB), so skip it on small hosts."""
+    look_ops.set_profile(bool(req.get("lowcpu")))
     if not req.get("lowmem"):
         return
     sc = bpy.context.scene
     if sc.render.engine == "CYCLES":
         sc.cycles.use_denoising = False
-        sc.cycles.use_auto_tile = True
-        sc.cycles.tile_size = 128
+        sc.cycles.use_auto_tile = False  # tiling writes a temp file to disk; a full small frame is cheaper
     sc.render.threads_mode = "FIXED"
     sc.render.threads = 1
     sc.render.use_persistent_data = False

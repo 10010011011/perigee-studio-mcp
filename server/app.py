@@ -18,6 +18,17 @@ from .config import DEFAULT_MAX_CHARS, MCP_TOKEN, redact, run_self_checks
 from .git_ops import cold_start_workspace
 from .jobs import JOBS
 from .tools_assets import tool_assets, tool_ext, tool_guide, tool_job
+def _harden_process() -> None:
+    """Make this process non-dumpable so same-user subprocesses (extensions) cannot read its environment or memory via /proc."""
+    try:
+        import ctypes
+
+        ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 4
+    except Exception:
+        pass
+
+
+_harden_process()
 from .tools_repo import tool_edit, tool_files, tool_find, tool_git, tool_map, tool_orient, tool_pin, tool_read
 from .tools_studio import quick_lint_hook, tool_lint, tool_look, tool_render
 from .utils import compact_json, make_test_png_bytes
@@ -77,9 +88,9 @@ mcp = FastMCP(
 )
 
 
-@mcp.tool(description="Session start: CLAUDE.md, next PLAN.md stage, branch, pins, jobs, health; check=true adds self-test image.")
-def orient(check: bool = False) -> Any:
-    data = tool_orient(check=check)
+@mcp.tool(description="Session start: CLAUDE.md, next PLAN.md stage, branch, pins, jobs, health; check=true adds self-test image. Pass known=<claude_md_sha> from an earlier call to skip resending an unchanged CLAUDE.md.")
+def orient(check: bool = False, known: str = "") -> Any:
+    data = tool_orient(check=check, known=known)
     txt = compact_json(data)
     if check:
         return [txt, Image(data=make_test_png_bytes(), format="png")]
@@ -116,7 +127,7 @@ def pin(op: str = "list", alias: str = "", path: str = "") -> str:
     return tool_pin(op=op, alias=alias, path=path)
 
 
-@mcp.tool(description="Git ops: status, diff, branch, switch, commit, push, snapshot, log, rollback, merge.")
+@mcp.tool(description="Git ops: status, diff, branch, switch, commit, push, snapshot, log, rollback, merge, delete_branch.")
 def git(op: str, name: str = "", msg: str = "", ref: str = "", hunks: bool = False, force: bool = False, confirm: bool = False, max_chars: int = DEFAULT_MAX_CHARS) -> str:
     return tool_git(op=op, name=name, msg=msg, ref=ref, hunks=hunks, force=force, confirm=confirm, max_chars=max_chars)
 
@@ -138,11 +149,11 @@ async def look(
     return [summary, Image(data=jpg, format="jpeg")] if jpg is not None else summary
 
 
-@mcp.tool(description="Async Cycles CPU render for final 2D plates, passes, or animated clips and sprite sheets. remote=true renders on GitHub Actions (more RAM) when the host is too small.")
+@mcp.tool(description="Async Cycles CPU render for final 2D plates, passes, or animated clips and sprite sheets. remote=true/false forces GitHub Actions or local; default auto uses Actions when the host CPU is tiny.")
 async def render(
     scene: str, cam: str = "all", preset: str = "plate_mobile", samples: int = 48, look: str = "clean_studio",
     safe_zone: bool = False, passes: str = "", clip: str = "", frame_range: str = "", every: int = 1,
-    fps: int = 12, package: str = "atlas", transparent: bool = False, remote: bool = False,
+    fps: int = 12, package: str = "atlas", transparent: bool = False, remote: bool | None = None,
 ) -> str:
     return await tool_render(
         scene=scene, cam=cam, preset=preset, samples=samples, look=look, safe_zone=safe_zone,

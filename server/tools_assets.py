@@ -68,7 +68,8 @@ def check_glb_budget(glb_rel: str, asset_type: str = "prop") -> dict[str, Any]:
     p = safe_path(glb_rel, allow_missing=False)
     stats = _glb_quick_stats(p)
     budgets = load_budgets().get("assets", {})
-    lim = budgets.get(asset_type, budgets.get("prop", {"max_tris": 4000, "max_draws": 2}))
+    asset_type = asset_type if asset_type in budgets else "prop"
+    lim = budgets.get(asset_type, {"max_tris": 4000, "max_draws": 3})
     issues: list[str] = []
     if stats["tris"] > lim.get("max_tris", 999999):
         issues.append(f"tris {stats['tris']}>{lim['max_tris']}")

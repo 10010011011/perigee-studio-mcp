@@ -24,18 +24,22 @@ from .config import (
     CACHE_DIR,
     FFMPEG_BIN,
     HEALTH,
+    LOWCPU,
     LOWMEM,
     LOWMEM_MAX_SIDE,
     QUICK_LINT_TIMEOUT_S,
     REFS_FILE,
     WORKSPACE_DIR,
     blender_data_cap_mb,
+    blender_rss_cap_mb,
+    proc_mem_mb,
     enforce_cache_lru,
     load_budgets,
     scrubbed_env,
 )
 from .git_ops import schedule_autosave
 from .jobs import JOBS
+from .render_remote import remote_ready, run_remote_render
 from .utils import compact_json, err_json, format_last_traceback, rel_str, safe_path
 
 RUNNER_SCRIPT = BLENDER_DIR / "runner.py"
@@ -83,6 +87,12 @@ def _prefetch_polyhaven_sync(scene_rel: str) -> None:
 
 
 _BLENDER_SEM = threading.Semaphore(1)
+
+
+def _proc_rss_mb(pid: int) -> int:
+    return proc_mem_mb(pid)
+
+
 OOM_RX = re.compile(r"out of memory|bad_alloc|MemoryError|cannot allocate", re.I)
 LOOK_SYNC_WAIT_S = 25
 
@@ -117,6 +127,7 @@ def _run_blender_locked(
     payload["budgets"] = load_budgets()
     payload["result_path"] = str(res_file)
     payload.setdefault("lowmem", LOWMEM)
+    payload.setdefault("lowcpu", LOWCPU)
     payload.setdefault("max_side", LOWMEM_MAX_SIDE)
     req_file.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -125,12 +136,30 @@ def _run_blender_locked(
         BLENDER_BIN, "-b", "--factory-startup", "-noaudio", "-t", "1" if payload["lowmem"] else "2",
         "--python-exit-code", "1", "--python", str(RUNNER_SCRIPT), "--", str(req_file),
     ]
-    cap = blender_data_cap_mb()
+    cap = blender_data_cap_mb()  # optional hard cap (BLENDER_MEM_CAP_MB), normally unset
     prlimit = shutil.which("prlimit")
     if cap and prlimit:
-        # kernel-enforced cap on private memory: a heavy render fails alone instead of killing the whole server
         cmd = [prlimit, f"--data={cap * 1024 * 1024}", "--", *cmd]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=scrubbed_env())
+    # watchdog: kill Blender (not the server) if its resident memory nears the container limit
+    rss_cap = blender_rss_cap_mb()
+    oom_flag = threading.Event()
+    stop_watch = threading.Event()
+    peak = [0]
+
+    def _watch() -> None:
+        while not stop_watch.wait(0.1):
+            if proc.poll() is not None:
+                return
+            rss = _proc_rss_mb(proc.pid)
+            peak[0] = max(peak[0], rss)
+            if rss_cap and rss > rss_cap:
+                oom_flag.set()
+                proc.kill()
+                return
+
+    if rss_cap:
+        threading.Thread(target=_watch, daemon=True).start()
     lines: list[str] = []
     try:
         assert proc.stdout is not None
@@ -153,14 +182,16 @@ def _run_blender_locked(
         if res_file.exists():
             return json.loads(res_file.read_text(encoding="utf-8"))
         tail = "\n".join(lines)
-        if proc.returncode in (-9, -11, -6) or OOM_RX.search(tail):
+        if oom_flag.is_set() or proc.returncode in (-9, -11, -6) or OOM_RX.search(tail):
             return {
                 "ok": False, "err": "oom",
-                "msg": f"Blender ran out of memory (cap {cap or 'none'} MB)",
+                "msg": f"Blender needed more than {rss_cap or cap or '?'} MB (peak {peak[0]} MB)",
                 "fix": "use a smaller preset, fewer samples, or render(remote=true)",
             }
-        return {"ok": False, "err": "blender_failed", "msg": format_last_traceback(tail), "fix": "check scene script syntax"}
+        msg = format_last_traceback(tail) or " | ".join(lines[-3:])[:300]
+        return {"ok": False, "err": "blender_failed", "msg": msg, "fix": "check scene script syntax"}
     finally:
+        stop_watch.set()
         if proc.poll() is None:
             proc.kill()
         req_file.unlink(missing_ok=True)
@@ -347,8 +378,6 @@ async def _async_render(params: dict[str, Any], progress: Any) -> dict[str, Any]
 
 
 async def _async_remote_render(params: dict[str, Any], progress: Any) -> dict[str, Any]:
-    from .render_remote import run_remote_render
-
     res = await asyncio.to_thread(run_remote_render, params, progress)
     if res.get("ok"):
         schedule_autosave()
@@ -369,9 +398,10 @@ async def tool_render(
     fps: int = 12,
     package: str = "atlas",
     transparent: bool = False,
-    remote: bool = False,
+    remote: bool | None = None,
 ) -> str:
-    if not remote:
+    use_remote = remote if remote is not None else (LOWCPU and remote_ready())
+    if not use_remote:
         if err := _require_blender():
             return err
     try:
@@ -379,13 +409,15 @@ async def tool_render(
     except Exception as exc:
         return err_json("bad_path", str(exc))
     params = {
-        "scene": sc_rel, "cam": cam, "preset": preset, "samples": max(8, min(samples, 256)),
+        "scene": sc_rel, "cam": cam, "preset": preset, "samples": max(1, min(samples, 256)),
         "look": look, "safe_zone": safe_zone, "passes": [x.strip() for x in passes.split(",") if x.strip()],
         "clip": clip, "frame_range": frame_range, "every": max(1, every), "fps": max(1, min(fps, 60)),
         "package": package, "transparent": transparent, "ffmpeg": FFMPEG_BIN,
     }
-    if remote:
+    if use_remote:
         rec = JOBS.submit("render", _async_remote_render, params, uses_blender=False)
-        return compact_json({"ok": True, "job_id": rec.id, "state": rec.state, "where": "github-actions"})
+        extra = {"why": "host CPU is tiny, so rendering on GitHub Actions"} if remote is None else {}
+        return compact_json({"ok": True, "job_id": rec.id, "state": rec.state, "where": "github-actions", **extra})
     rec = JOBS.submit("render", _async_render, params, uses_blender=True)
-    return compact_json({"ok": True, "job_id": rec.id, "state": rec.state, "qpos": JOBS.queue_pos(rec.id)})
+    extra = {"note": "slow host: set up remote render (guides/troubleshooting.md)"} if LOWCPU else {}
+    return compact_json({"ok": True, "job_id": rec.id, "state": rec.state, "qpos": JOBS.queue_pos(rec.id), **extra})

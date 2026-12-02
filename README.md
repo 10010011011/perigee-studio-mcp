@@ -49,6 +49,6 @@ pinned: false
 
 ## Small hosts (Render free, 512 MB)
 
-- The server detects its RAM limit and switches to **low-memory mode**: OIDN denoising off (it needs 0.5-1 GB), one render thread, long side capped at 1024 px. Blender also runs under a kernel memory cap, so a heavy render returns `err: oom` instead of crashing the server. Check `/health` for `mem_limit_mb` and `lowmem`.
+- The server detects its RAM limit and switches to **low-memory mode**: OIDN denoising off (it needs 0.5-1 GB), one render thread, long side capped at 1280 px. Blender also runs under a kernel memory cap, so a heavy render returns `err: oom` instead of crashing the server. Check `/health` for `mem_limit_mb` and `lowmem`.
 - Only one Blender process runs at a time; slow `look` ops move to jobs automatically.
 - `render(remote=true)` uses GitHub Actions for heavy renders; setup is in `guides/troubleshooting.md`.

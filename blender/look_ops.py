@@ -49,7 +49,16 @@ def _apply_clay_override(enable: bool) -> None:
         vl.material_override = None
 
 
+PROFILE = {"lowcpu": False}
+
+
+def set_profile(lowcpu: bool) -> None:
+    PROFILE["lowcpu"] = lowcpu
+
+
 def _render_view(cam: bpy.types.Object, out_path: Path, w: int, h: int, samples: int = 16, transparent: bool = False) -> None:
+    if PROFILE["lowcpu"]:
+        samples = max(4, samples // 2)  # tiny CPU quota: halve the sampling for quick looks
     sc = bpy.context.scene
     sc.camera = cam
     sc.render.resolution_x = w
