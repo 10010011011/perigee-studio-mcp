@@ -1,0 +1,32 @@
+name: Apply patch
+
+on:
+  push:
+    paths:
+      - ".github/workflows/apply-patch.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply, verify checksums, commit
+        run: |
+          git config user.name "studio-bot"
+          git config user.email "studio-bot@users.noreply.github.com"
+          if git apply --unidiff-zero --whitespace=nowarn patches/fixes-2.patch 2>/tmp/apply.err && sha256sum -c patches/fixes-2.sha256 >/tmp/verify.txt 2>&1; then
+            git rm -q -r -f patches .github/workflows/apply-patch.yml
+            git add -A
+            git commit -q -m "Memory watchdog, auto remote render on tiny CPUs, orient savings, delete_branch, fixes"
+          else
+            git checkout -q -- .
+            git clean -fdq
+            { echo "FAILED"; cat /tmp/apply.err; grep -v ": OK" /tmp/verify.txt; } > patches/failure.txt || true
+            git add patches/failure.txt
+            git commit -q -m "patch failed, see patches/failure.txt"
+          fi
+          git push
